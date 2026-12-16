@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.worktrees/
+todo.md
+.DS_Store
