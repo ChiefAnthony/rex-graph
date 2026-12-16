@@ -1,0 +1,638 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "./cli.js";
+import type {
+	GraphResponse,
+	GraphState,
+	MarkDoneResponse,
+	NodeMutationResponse,
+	ThreadNode,
+} from "./types.js";
+
+interface RecordedRequest {
+	readonly method: string;
+	readonly url: string;
+	readonly body: unknown;
+}
+
+function makeNode(overrides: Partial<ThreadNode> & Pick<ThreadNode, "id" | "title">): ThreadNode {
+	return {
+		agent: "claude",
+		mode: "discuss",
+		prompt: "",
+		cwd: "/tmp/repo",
+		worktree: false,
+		worktreeBranch: null,
+		autoStart: true,
+		dependsOn: [],
+		status: "draft",
+		blockId: null,
+		note: "",
+		createdAt: 100,
+		updatedAt: 100,
+		...overrides,
+	};
+}
+
+function makeGraph(overrides?: Partial<GraphState>): GraphState {
+	return {
+		sessionId: "sess-test",
+		defaultCwd: "/tmp/repo",
+		nodes: [],
+		view: {
+			windowId: null,
+			graphBlockId: null,
+			dockedNodeId: null,
+		},
+		...overrides,
+	};
+}
+
+async function readBody(req: IncomingMessage): Promise<unknown> {
+	const chunks: Buffer[] = [];
+	for await (const chunk of req) {
+		chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+	}
+	const text = Buffer.concat(chunks).toString("utf8").trim();
+	if (text.length === 0) {
+		return null;
+	}
+	return JSON.parse(text);
+}
+
+function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
+	res.writeHead(statusCode, { "content-type": "application/json" });
+	res.end(JSON.stringify(payload));
+}
+
+describe("rex-graph CLI", () => {
+	const activeServers: Server[] = [];
+	const tempDirs: string[] = [];
+
+	afterEach(async () => {
+		while (activeServers.length > 0) {
+			const srv = activeServers.pop();
+			if (srv) {
+				await new Promise<void>((resolve) => {
+					srv.close(() => resolve());
+				});
+			}
+		}
+		while (tempDirs.length > 0) {
+			const dir = tempDirs.pop();
+			if (dir) {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}
+	});
+
+	async function startTestServer(
+		handler: (req: IncomingMessage, res: ServerResponse, body: unknown) => void,
+	): Promise<{ baseUrl: string; requests: RecordedRequest[] }> {
+		const requests: RecordedRequest[] = [];
+		const server = createServer(async (req, res) => {
+			const body = await readBody(req);
+			requests.push({
+				method: req.method ?? "GET",
+				url: req.url ?? "/",
+				body,
+			});
+			if (req.method === "GET" && req.url === "/api/health") {
+				sendJson(res, 200, { ok: true, pid: process.pid });
+				return;
+			}
+			handler(req, res, body);
+		});
+		activeServers.push(server);
+
+		await new Promise<void>((resolve, reject) => {
+			server.once("error", reject);
+			server.listen(0, "127.0.0.1", () => resolve());
+		});
+
+		const address = server.address();
+		if (!address || typeof address === "string") {
+			throw new Error("Expected TCP server address");
+		}
+		return {
+			baseUrl: `http://127.0.0.1:${address.port}`,
+			requests,
+		};
+	}
+
+	function createTempDir(): string {
+		const dir = mkdtempSync(path.join(os.tmpdir(), "rex-graph-cli-test-"));
+		tempDirs.push(dir);
+		return dir;
+	}
+
+	it("add posts CreateNodeInput and prints ONLY the created node ID for shell substitution", async () => {
+		const createdNode = makeNode({
+			id: "node-42",
+			title: "Implement server routes",
+			agent: "codex",
+			mode: "build",
+			prompt: "Build endpoints from spec",
+			cwd: "/tmp/custom-cwd",
+			worktree: true,
+			autoStart: false,
+			dependsOn: ["a", "b"],
+		});
+		const { baseUrl, requests } = await startTestServer((req, res) => {
+			if (req.method === "POST" && req.url === "/api/nodes?session=sess-1") {
+				const payload: NodeMutationResponse = {
+					node: createdNode,
+					graph: makeGraph({ sessionId: "sess-1", nodes: [createdNode] }),
+				};
+				sendJson(res, 201, payload);
+				return;
+			}
+			sendJson(res, 404, { error: "Unexpected route" });
+		});
+
+		const dir = createTempDir();
+		const promptFile = path.join(dir, "brief.md");
+		writeFileSync(promptFile, "Build endpoints from spec", "utf8");
+
+		const out: string[] = [];
+		const err: string[] = [];
+		const code = await runCli(
+			[
+				"add",
+				"Implement server routes",
+				"--agent",
+				"codex",
+				"--mode",
+				"build",
+				"--after",
+				"a, b ,",
+				"--worktree",
+				"--draft",
+				"--cwd",
+				"/tmp/custom-cwd",
+				"--prompt-file",
+				promptFile,
+			],
+			{
+				env: { REX_GRAPH_URL: baseUrl, REX_SESSION: "sess-1" },
+				stdout: (line) => out.push(line),
+				stderr: (line) => err.push(line),
+			},
+		);
+
+		expect(err).toEqual([]);
+		expect(code).toBe(0);
+		expect(out).toEqual(["node-42"]);
+
+		const postReq = requests.find((item) => item.method === "POST");
+		expect(postReq).toEqual({
+			method: "POST",
+			url: "/api/nodes?session=sess-1",
+			body: {
+				title: "Implement server routes",
+				agent: "codex",
+				mode: "build",
+				prompt: "Build endpoints from spec",
+				cwd: "/tmp/custom-cwd",
+				worktree: true,
+				autoStart: false,
+				dependsOn: ["a", "b"],
+			},
+		});
+	});
+
+	it("done falls back to REX_GRAPH_NODE_ID, posts note, and reports newly started child IDs", async () => {
+		const doneNode = makeNode({
+			id: "parent-9",
+			title: "Parent task",
+			status: "done",
+			note: "All routes verified",
+		});
+		const { baseUrl, requests } = await startTestServer((req, res) => {
+			if (req.method === "POST" && req.url === "/api/nodes/parent-9/done?session=sess-2") {
+				const payload: MarkDoneResponse = {
+					node: doneNode,
+					startedIds: ["child-1", "child-2"],
+					graph: makeGraph({ sessionId: "sess-2", nodes: [doneNode] }),
+				};
+				sendJson(res, 200, payload);
+				return;
+			}
+			sendJson(res, 404, { error: "Unexpected route" });
+		});
+
+		const out: string[] = [];
+		const err: string[] = [];
+		const code = await runCli(["done", "--note", "All routes verified"], {
+			env: {
+				REX_GRAPH_URL: baseUrl,
+				REX_GRAPH_SESSION: "sess-2",
+				REX_GRAPH_NODE_ID: "parent-9",
+			},
+			stdout: (line) => out.push(line),
+			stderr: (line) => err.push(line),
+		});
+
+		expect(err).toEqual([]);
+		expect(code).toBe(0);
+		expect(out).toHaveLength(1);
+		expect(out[0]).toContain("parent-9");
+		expect(out[0]).toContain("child-1");
+		expect(out[0]).toContain("child-2");
+
+		const postReq = requests.find((item) => item.method === "POST");
+		expect(postReq).toEqual({
+			method: "POST",
+			url: "/api/nodes/parent-9/done?session=sess-2",
+			body: { note: "All routes verified" },
+		});
+
+		const missingErr: string[] = [];
+		const missingCode = await runCli(["done"], {
+			env: { REX_GRAPH_URL: baseUrl, REX_GRAPH_SESSION: "sess-2" },
+			stdout: () => {},
+			stderr: (line) => missingErr.push(line),
+		});
+		expect(missingCode).toBe(1);
+		expect(missingErr.join("\n")).toContain("REX_GRAPH_NODE_ID");
+	});
+
+	it("ls prints derived pills (Done, Discussing, Waiting 0/1) and ls --json outputs valid JSON", async () => {
+		const graph = makeGraph({
+			sessionId: "sess-ls",
+			nodes: [
+				makeNode({
+					id: "n-root",
+					title: "Contract finished",
+					agent: "claude",
+					mode: "discuss",
+					status: "done",
+				}),
+				makeNode({
+					id: "n-live",
+					title: "API discussion",
+					agent: "claude",
+					mode: "discuss",
+					dependsOn: ["n-root"],
+					status: "running",
+				}),
+				makeNode({
+					id: "n-wait",
+					title: "Build worker",
+					agent: "codex",
+					mode: "build",
+					dependsOn: ["n-live"],
+					status: "draft",
+				}),
+			],
+		});
+
+		const { baseUrl } = await startTestServer((req, res) => {
+			if (req.method === "GET" && req.url === "/api/graph?session=sess-ls") {
+				const payload: GraphResponse = { graph };
+				sendJson(res, 200, payload);
+				return;
+			}
+			sendJson(res, 404, { error: "Unexpected route" });
+		});
+
+		const tableLines: string[] = [];
+		const tableCode = await runCli(["ls", "--session", "sess-ls"], {
+			env: { REX_GRAPH_URL: baseUrl },
+			stdout: (line) => tableLines.push(line),
+			stderr: () => {},
+		});
+
+		expect(tableCode).toBe(0);
+		expect(tableLines).toHaveLength(3);
+		expect(tableLines[0]).toContain("n-root");
+		expect(tableLines[0]).toContain("HEAD");
+		expect(tableLines[0]).toContain("Done");
+		expect(tableLines[0]).toContain("discuss:claude");
+		expect(tableLines[1]).toContain("n-live");
+		expect(tableLines[1]).toContain("THREAD");
+		expect(tableLines[1]).toContain("Discussing");
+		expect(tableLines[1]).toContain("deps=[n-root]");
+		expect(tableLines[2]).toContain("n-wait");
+		expect(tableLines[2]).toContain("DRAFT");
+		expect(tableLines[2]).toContain("Waiting 0/1");
+		expect(tableLines[2]).toContain("build:codex");
+		expect(tableLines[2]).toContain("deps=[n-live]");
+
+		const jsonLines: string[] = [];
+		const jsonCode = await runCli(["ls", "--session", "sess-ls", "--json"], {
+			env: { REX_GRAPH_URL: baseUrl },
+			stdout: (line) => jsonLines.push(line),
+			stderr: () => {},
+		});
+
+		expect(jsonCode).toBe(0);
+		const parsedJson: unknown = JSON.parse(jsonLines.join("\n"));
+		expect(parsedJson).toEqual(graph);
+	});
+
+	it("dock, undock, start, rm, and open hit expected endpoints and invalid --agent exits non-zero", async () => {
+		const initialGraph = makeGraph({ sessionId: "sess-ops" });
+		const startedNode = makeNode({
+			id: "n-1",
+			title: "Worker",
+			status: "running",
+			blockId: "blk-99",
+		});
+
+		const { baseUrl, requests } = await startTestServer((req, res) => {
+			if (req.method === "GET" && req.url === "/api/graph?session=sess-ops") {
+				sendJson(res, 200, { graph: initialGraph });
+				return;
+			}
+			if (req.method === "POST" && req.url === "/api/register-view?session=sess-ops") {
+				sendJson(res, 200, { ok: true });
+				return;
+			}
+			if (req.method === "POST" && req.url === "/api/dock?session=sess-ops") {
+				sendJson(res, 200, { ok: true });
+				return;
+			}
+			if (req.method === "POST" && req.url === "/api/nodes/n-1/start?session=sess-ops&force=1") {
+				sendJson(res, 200, { node: startedNode, graph: initialGraph });
+				return;
+			}
+			if (req.method === "DELETE" && req.url === "/api/nodes/n-1?session=sess-ops") {
+				sendJson(res, 200, { ok: true });
+				return;
+			}
+			sendJson(res, 404, { error: `Unhandled ${req.method} ${req.url}` });
+		});
+
+		const env = { REX_GRAPH_URL: baseUrl, REX_SESSION: "sess-ops" };
+
+		const openOut: string[] = [];
+		let openOptsReceived: unknown = null;
+		const openCode = await runCli(["open"], {
+			env,
+			stdout: (line) => openOut.push(line),
+			stderr: () => {},
+			openRexGraphTab: async (opts) => {
+				openOptsReceived = opts;
+				return { windowId: "win-7", graphBlockId: "blk-graph" };
+			},
+		});
+		expect(openCode).toBe(0);
+		expect(openOptsReceived).toEqual({
+			sessionId: "sess-ops",
+			baseUrl,
+			currentGraph: initialGraph,
+		});
+		expect(openOut).toEqual([`Graph ready in window win-7 (${baseUrl})`]);
+
+		const dockCode = await runCli(["dock", "n-1", "--focus"], {
+			env,
+			stdout: () => {},
+			stderr: () => {},
+		});
+		expect(dockCode).toBe(0);
+
+		const undockCode = await runCli(["undock"], {
+			env,
+			stdout: () => {},
+			stderr: () => {},
+		});
+		expect(undockCode).toBe(0);
+
+		const startOut: string[] = [];
+		const startCode = await runCli(["start", "n-1", "--force"], {
+			env,
+			stdout: (line) => startOut.push(line),
+			stderr: () => {},
+		});
+		expect(startCode).toBe(0);
+		expect(startOut[0]).toContain("n-1");
+		expect(startOut[0]).toContain("blk-99");
+
+		const rmCode = await runCli(["rm", "n-1"], {
+			env,
+			stdout: () => {},
+			stderr: () => {},
+		});
+		expect(rmCode).toBe(0);
+
+		const nonHealthRequests = requests.filter((req) => req.url !== "/api/health");
+		expect(nonHealthRequests).toEqual([
+			{
+				method: "GET",
+				url: "/api/graph?session=sess-ops",
+				body: null,
+			},
+			{
+				method: "POST",
+				url: "/api/register-view?session=sess-ops",
+				body: { windowId: "win-7", graphBlockId: "blk-graph" },
+			},
+			{
+				method: "POST",
+				url: "/api/dock?session=sess-ops",
+				body: { nodeId: "n-1", focus: true },
+			},
+			{
+				method: "POST",
+				url: "/api/dock?session=sess-ops",
+				body: { nodeId: null },
+			},
+			{
+				method: "POST",
+				url: "/api/nodes/n-1/start?session=sess-ops&force=1",
+				body: {},
+			},
+			{
+				method: "DELETE",
+				url: "/api/nodes/n-1?session=sess-ops",
+				body: null,
+			},
+		]);
+
+		const badAgentOut: string[] = [];
+		const badAgentErr: string[] = [];
+		const badAgentCode = await runCli(["add", "Bad agent node", "--agent", "unknown-bot"], {
+			env,
+			stdout: (line) => badAgentOut.push(line),
+			stderr: (line) => badAgentErr.push(line),
+		});
+		expect(badAgentCode).not.toBe(0);
+		expect(badAgentOut).toEqual([]);
+		expect(badAgentErr.join("\n")).toContain("Invalid --agent");
+		expect(badAgentErr.join("\n")).toContain("unknown-bot");
+	});
+
+	it("resolves session via rex ls fallback and launches terminal-browser via default openRexGraphTab", async () => {
+		const binDir = createTempDir();
+		const logFile = path.join(binDir, "rex-calls.jsonl");
+		const fakeRexPath = path.join(binDir, "rex");
+		const script = [
+			`#!${process.execPath}`,
+			`const fs = require("node:fs");`,
+			`const args = process.argv.slice(2);`,
+			`fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");`,
+			`if (args[0] === "whoami") { process.exit(1); }`,
+			`if (args[0] === "ls") { process.stdout.write(JSON.stringify({ sessions: [{ session_id: "sess-from-ls" }] })); process.exit(0); }`,
+			`if (args[0] === "api" && args[4] === "session.view") {`,
+			`  process.stdout.write(JSON.stringify({ windows: [{ window_id: "w-other", layers: [{ kind: "tiled", layout: { block_id: "b-other" } }] }] }));`,
+			`  process.exit(0);`,
+			`}`,
+			`if (args[0] === "api" && args[4] === "session.new_window") {`,
+			`  process.stdout.write(JSON.stringify({ window_id: "w-new", block_ids: ["b-graph"] }));`,
+			`  process.exit(0);`,
+			`}`,
+			`if (args[0] === "block" && args[1] === "call") {`,
+			`  process.stdout.write("{}");`,
+			`  process.exit(0);`,
+			`}`,
+			`process.exit(1);`,
+		].join("\n");
+		writeFileSync(fakeRexPath, script, "utf8");
+		chmodSync(fakeRexPath, 0o755);
+
+		const { baseUrl, requests } = await startTestServer((req, res) => {
+			if (req.method === "GET" && req.url === "/api/graph?session=sess-from-ls") {
+				sendJson(res, 200, {
+					graph: makeGraph({
+						sessionId: "sess-from-ls",
+						view: { windowId: "w-stale", graphBlockId: "b-gone", dockedNodeId: null },
+					}),
+				});
+				return;
+			}
+			if (req.method === "POST" && req.url === "/api/register-view?session=sess-from-ls") {
+				sendJson(res, 200, { ok: true });
+				return;
+			}
+			sendJson(res, 404, { error: "Not found" });
+		});
+
+		const out: string[] = [];
+		const err: string[] = [];
+		const code = await runCli(["open"], {
+			env: {
+				REX_GRAPH_URL: baseUrl,
+				PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+			},
+			stdout: (line) => out.push(line),
+			stderr: (line) => err.push(line),
+		});
+
+		expect(err).toEqual([]);
+		expect(code).toBe(0);
+		expect(out).toEqual([`Graph ready in window w-new (${baseUrl})`]);
+
+		const calls = readFileSync(logFile, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		expect(calls[0]).toEqual(["whoami", "--json"]);
+		expect(calls[1]).toEqual(["ls", "--json"]);
+		expect(calls[2]).toEqual(["api", "call", "-s", "sess-from-ls", "session.view", "{}"]);
+		expect(calls[3]?.slice(0, 5)).toEqual([
+			"api",
+			"call",
+			"-s",
+			"sess-from-ls",
+			"session.new_window",
+		]);
+		expect(calls[4]?.slice(0, 6)).toEqual([
+			"block",
+			"call",
+			"-s",
+			"sess-from-ls",
+			"-b",
+			"b-graph",
+		]);
+		const expectedUrl = `${baseUrl}/?session=sess-from-ls&window=w-new&block=b-graph`;
+		expect(calls[4]?.[7]).toBe(
+			JSON.stringify({ data: `exec terminal-browser open ${JSON.stringify(expectedUrl)}\r` }),
+		);
+
+		const registerReq = requests.find((item) => item.url.startsWith("/api/register-view"));
+		expect(registerReq?.body).toEqual({ windowId: "w-new", graphBlockId: "b-graph" });
+	});
+
+	it("focuses existing window when currentGraph.view.graphBlockId is still in a split tiled layout", async () => {
+		const binDir = createTempDir();
+		const logFile = path.join(binDir, "rex-focus-calls.jsonl");
+		const fakeRexPath = path.join(binDir, "rex");
+		const script = [
+			`#!${process.execPath}`,
+			`const fs = require("node:fs");`,
+			`const args = process.argv.slice(2);`,
+			`fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");`,
+			`if (args[0] === "api" && args[4] === "session.view") {`,
+			`  process.stdout.write(JSON.stringify({`,
+			`    windows: [{`,
+			`      window_id: "w-existing",`,
+			`      layers: [{`,
+			`        kind: "tiled",`,
+			`        layout: { split: { before: { block_id: "b-existing" }, after: { block_id: "b-docked" } } }`,
+			`      }]`,
+			`    }]`,
+			`  }));`,
+			`  process.exit(0);`,
+			`}`,
+			`if (args[0] === "api" && args[4] === "session.focus_window") {`,
+			`  process.stdout.write("{}");`,
+			`  process.exit(0);`,
+			`}`,
+			`process.exit(1);`,
+		].join("\n");
+		writeFileSync(fakeRexPath, script, "utf8");
+		chmodSync(fakeRexPath, 0o755);
+
+		const { baseUrl, requests } = await startTestServer((req, res) => {
+			if (req.method === "GET" && req.url === "/api/graph?session=s-focus") {
+				sendJson(res, 200, {
+					graph: makeGraph({
+						sessionId: "s-focus",
+						view: { windowId: "w-old", graphBlockId: "b-existing", dockedNodeId: "n-1" },
+					}),
+				});
+				return;
+			}
+			if (req.method === "POST" && req.url === "/api/register-view?session=s-focus") {
+				sendJson(res, 200, { ok: true });
+				return;
+			}
+			sendJson(res, 404, { error: "Not found" });
+		});
+
+		const out: string[] = [];
+		const code = await runCli(["open", "--session", "s-focus"], {
+			env: {
+				REX_GRAPH_URL: baseUrl,
+				PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+			},
+			stdout: (line) => out.push(line),
+			stderr: () => {},
+		});
+
+		expect(code).toBe(0);
+		expect(out).toEqual([`Graph ready in window w-existing (${baseUrl})`]);
+
+		const calls = readFileSync(logFile, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		expect(calls).toEqual([
+			["api", "call", "-s", "s-focus", "session.view", "{}"],
+			[
+				"api",
+				"call",
+				"-s",
+				"s-focus",
+				"session.focus_window",
+				JSON.stringify({ window_id: "w-existing" }),
+			],
+		]);
+		const registerReq = requests.find((item) => item.url.startsWith("/api/register-view"));
+		expect(registerReq?.body).toEqual({ windowId: "w-existing", graphBlockId: "b-existing" });
+	});
+});
