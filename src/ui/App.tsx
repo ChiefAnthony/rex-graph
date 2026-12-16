@@ -1067,7 +1067,7 @@ function GraphWorkspace() {
 	const [busy, setBusy] = useState(false);
 	const [toast, setToast] = useState<ToastState | null>(null);
 
-	const initialFitDoneRef = useRef(false);
+	const lastFittedCountRef = useRef(0);
 	const toastCounterRef = useRef(0);
 
 	const showToast = useCallback((message: string, tone: "error" | "info" = "error") => {
@@ -1210,12 +1210,19 @@ function GraphWorkspace() {
 	}, [apiQuery, applyIncomingGraph]);
 
 	useEffect(() => {
-		if (!initialFitDoneRef.current && graph.nodes.length > 0) {
-			initialFitDoneRef.current = true;
-			window.requestAnimationFrame(() => {
-				void fitView({ padding: 0.18, duration: 200 });
-			});
+		if (graph.nodes.length === 0) {
+			lastFittedCountRef.current = 0;
+			return;
 		}
+		if (graph.nodes.length > lastFittedCountRef.current) {
+			lastFittedCountRef.current = graph.nodes.length;
+			const timer = window.setTimeout(() => {
+				void fitView({ padding: 0.2, maxZoom: 1.05, duration: 180 });
+			}, 40);
+			return () => window.clearTimeout(timer);
+		}
+		lastFittedCountRef.current = graph.nodes.length;
+		return undefined;
 	}, [fitView, graph.nodes.length]);
 
 	const derivedViews = useMemo(() => deriveGraphViews(graph.nodes), [graph.nodes]);
@@ -1818,7 +1825,7 @@ function GraphWorkspace() {
 					minZoom={0.2}
 					maxZoom={1.75}
 					fitView
-					fitViewOptions={{ padding: 0.18 }}
+					fitViewOptions={{ padding: 0.2, maxZoom: 1.05 }}
 					proOptions={{ hideAttribution: true }}
 				>
 					<Background
