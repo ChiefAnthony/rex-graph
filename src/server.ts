@@ -6,6 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+	type DevChatProvider,
+	type McpBackend,
+	createMcpTraceRegistry,
+	getMcpServerMetadata,
+	handleMcpJsonRpc,
+	makeMcpParseErrorResponse,
+	runDevChat,
+} from "./mcp.js";
+import {
 	type RexAdapter,
 	type RexEventSubscription,
 	type RexSessionEvent,
@@ -13,8 +22,13 @@ import {
 } from "./rex.js";
 import {
 	type AgentKind,
+	type AppCommandRequest,
+	type AppCommandResult,
 	type CreateNodeInput,
 	DEFAULT_PORT,
+	type DerivedNodeView,
+	type DevChatMessage,
+	type DevChatRequest,
 	type DockInput,
 	type GraphResponse,
 	type GraphState,
@@ -28,7 +42,11 @@ import {
 	type RegisterViewInput,
 	type ThreadMode,
 	type ThreadNode,
+	type UiClientState,
+	type UiPanelSummary,
+	type UiStatusFilter,
 	type UpdateNodeInput,
+	deriveGraphViews,
 	findReadyAutoStartIds,
 	isAgentKind,
 	isNodeStatus,
@@ -41,6 +59,9 @@ export interface GraphServerOptions {
 	readonly stateDir?: string;
 	readonly uiDistDir?: string;
 	readonly rex?: RexAdapter;
+	readonly devMode?: boolean;
+	readonly claudeBin?: string;
+	readonly devChatProvider?: DevChatProvider;
 }
 
 export interface GraphServerHandle {
@@ -53,21 +74,39 @@ type ParseResult<T> =
 	| { readonly kind: "ok"; readonly value: T }
 	| { readonly kind: "error"; readonly message: string };
 
+interface PendingAppCommand {
+	readonly resolve: (result: AppCommandResult) => void;
+	readonly timer: NodeJS.Timeout;
+}
+
 interface SessionContext {
 	graph: GraphState;
+	uiState: UiClientState | null;
 	readonly sseClients: Set<http.ServerResponse>;
+	readonly pendingCommands: Map<string, PendingAppCommand>;
 	readonly seenWorking: Set<string>;
 	subscription: RexEventSubscription | null;
 	queue: Promise<void>;
 }
 
+class ActionError extends Error {
+	readonly statusCode: number;
+
+	constructor(statusCode: number, message: string) {
+		super(message);
+		this.statusCode = statusCode;
+	}
+}
+
 const CORS_HEADERS: Record<string, string> = {
 	"Access-Control-Allow-Origin": "*",
 	"Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-	"Access-Control-Allow-Headers": "Content-Type, Accept",
+	"Access-Control-Allow-Headers":
+		"Content-Type, Accept, Mcp-Session-Id, x-rex-graph-dev, x-rex-graph-trace-id",
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const APP_COMMAND_TIMEOUT_MS = 5000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -350,6 +389,152 @@ function parseDockInput(raw: unknown): ParseResult<DockInput> {
 			...(raw.graphBlockId !== undefined ? { graphBlockId: raw.graphBlockId } : {}),
 		},
 	};
+}
+
+function isUiStatusFilter(value: unknown): value is UiStatusFilter {
+	return (
+		value === "all" ||
+		value === "needs_you" ||
+		value === "active" ||
+		value === "waiting" ||
+		value === "done"
+	);
+}
+
+function parseUiPanelSummary(raw: unknown): UiPanelSummary | null {
+	if (!isRecord(raw) || typeof raw.kind !== "string") {
+		return null;
+	}
+	switch (raw.kind) {
+		case "closed":
+			return { kind: "closed" };
+		case "inspect":
+			if (typeof raw.nodeId !== "string") {
+				return null;
+			}
+			return { kind: "inspect", nodeId: raw.nodeId };
+		case "compose":
+			if (!isStringArray(raw.dependsOn)) {
+				return null;
+			}
+			return { kind: "compose", dependsOn: [...raw.dependsOn] };
+		default:
+			return null;
+	}
+}
+
+function parseUiClientState(raw: unknown): ParseResult<UiClientState> {
+	if (!isRecord(raw)) {
+		return { kind: "error", message: "uiState must be a JSON object" };
+	}
+	if (typeof raw.rootFilter !== "string") {
+		return { kind: "error", message: "rootFilter must be a string" };
+	}
+	if (!isUiStatusFilter(raw.statusFilter)) {
+		return { kind: "error", message: "Invalid statusFilter" };
+	}
+	const panel = parseUiPanelSummary(raw.panel);
+	if (!panel) {
+		return { kind: "error", message: "Invalid panel summary" };
+	}
+	if (!isStringArray(raw.selectedEdgeIds)) {
+		return { kind: "error", message: "selectedEdgeIds must be an array of strings" };
+	}
+	if (typeof raw.devMode !== "boolean") {
+		return { kind: "error", message: "devMode must be a boolean" };
+	}
+	let updatedAt = Date.now();
+	if (raw.updatedAt !== undefined) {
+		if (typeof raw.updatedAt !== "number" || !Number.isFinite(raw.updatedAt)) {
+			return { kind: "error", message: "updatedAt must be a finite number" };
+		}
+		updatedAt = raw.updatedAt;
+	}
+	return {
+		kind: "ok",
+		value: {
+			rootFilter: raw.rootFilter,
+			statusFilter: raw.statusFilter,
+			panel,
+			selectedEdgeIds: [...raw.selectedEdgeIds],
+			devMode: raw.devMode,
+			updatedAt,
+		},
+	};
+}
+
+function parseAppCommandResult(raw: unknown): ParseResult<AppCommandResult> {
+	if (!isRecord(raw)) {
+		return { kind: "error", message: "Request body must be a JSON object" };
+	}
+	if (typeof raw.requestId !== "string" || raw.requestId.trim().length === 0) {
+		return { kind: "error", message: "requestId must be a non-empty string" };
+	}
+	if (typeof raw.ok !== "boolean") {
+		return { kind: "error", message: "ok must be a boolean" };
+	}
+	if (raw.error !== undefined && typeof raw.error !== "string") {
+		return { kind: "error", message: "error must be a string" };
+	}
+	return {
+		kind: "ok",
+		value: {
+			requestId: raw.requestId.trim(),
+			ok: raw.ok,
+			...("result" in raw ? { result: raw.result } : {}),
+			...(raw.error !== undefined ? { error: raw.error } : {}),
+		},
+	};
+}
+
+function parseDevChatRequest(raw: unknown): ParseResult<DevChatRequest> {
+	if (!isRecord(raw)) {
+		return { kind: "error", message: "Request body must be a JSON object" };
+	}
+	if (!Array.isArray(raw.messages) || raw.messages.length === 0) {
+		return { kind: "error", message: "messages must be a non-empty array" };
+	}
+	const messages: DevChatMessage[] = [];
+	for (const entry of raw.messages) {
+		if (!isRecord(entry)) {
+			return { kind: "error", message: "Each message must be an object" };
+		}
+		if (entry.role !== "user" && entry.role !== "assistant") {
+			return { kind: "error", message: "Each message role must be user or assistant" };
+		}
+		if (typeof entry.content !== "string") {
+			return { kind: "error", message: "Each message content must be a string" };
+		}
+		messages.push({ role: entry.role, content: entry.content });
+	}
+	if (raw.uiState !== undefined) {
+		const parsedUiState = parseUiClientState(raw.uiState);
+		if (parsedUiState.kind === "error") {
+			return parsedUiState;
+		}
+		return {
+			kind: "ok",
+			value: {
+				messages,
+				uiState: parsedUiState.value,
+			},
+		};
+	}
+	return {
+		kind: "ok",
+		value: { messages },
+	};
+}
+
+function getHeaderValue(req: http.IncomingMessage, name: string): string | undefined {
+	const value = req.headers[name.toLowerCase()];
+	if (typeof value === "string") {
+		return value;
+	}
+	if (Array.isArray(value)) {
+		return value[0];
+	}
+	return undefined;
 }
 
 function readRequestBody(req: http.IncomingMessage): Promise<ParseResult<unknown>> {
@@ -665,7 +850,13 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 	const rex = options?.rex ?? createLiveRexAdapter();
 
 	const sessions = new Map<string, SessionContext>();
+	const traceRegistry = createMcpTraceRegistry();
 	let closed = false;
+
+	const isDevModeRequest = (req: http.IncomingMessage): boolean =>
+		options?.devMode === true ||
+		process.env.REX_GRAPH_DEV === "1" ||
+		getHeaderValue(req, "x-rex-graph-dev") === "1";
 
 	const broadcast = (session: SessionContext): void => {
 		const frame = `data: ${JSON.stringify(session.graph)}\n\n`;
@@ -784,7 +975,9 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 		const loaded = loadPersistedSessionGraph(stateDir, sessionId);
 		const context: SessionContext = {
 			graph: loaded.graph,
+			uiState: null,
 			sseClients: new Set(),
+			pendingCommands: new Map(),
 			seenWorking: new Set(),
 			subscription: null,
 			queue: Promise.resolve(),
@@ -894,6 +1087,388 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 		return startedNode;
 	};
 
+	const getAppStateOp = (
+		sessionId: string,
+	): {
+		readonly graph: GraphState;
+		readonly views: Record<string, DerivedNodeView>;
+		readonly uiState: UiClientState | null;
+	} => {
+		const session = getSession(sessionId);
+		const viewMap = deriveGraphViews(session.graph.nodes);
+		const views: Record<string, DerivedNodeView> = Object.fromEntries(viewMap);
+		return {
+			graph: session.graph,
+			views,
+			uiState: session.uiState,
+		};
+	};
+
+	const addThreadOp = async (
+		sessionId: string,
+		input: CreateNodeInput,
+	): Promise<NodeMutationResponse> => {
+		const session = getSession(sessionId);
+		return runExclusive(session, async () => {
+			const existingById = new Map(session.graph.nodes.map((n) => [n.id, n]));
+			const dependsOn = input.dependsOn ?? [];
+			for (const depId of dependsOn) {
+				if (!existingById.has(depId)) {
+					throw new ActionError(400, `Unknown dependency node: ${depId}`);
+				}
+			}
+
+			const now = Date.now();
+			const id = generateNodeId(new Set(existingById.keys()));
+			const newNode: ThreadNode = {
+				id,
+				title: input.title,
+				agent: input.agent ?? "claude",
+				mode: input.mode ?? "discuss",
+				prompt: input.prompt ?? "",
+				cwd: input.cwd ?? session.graph.defaultCwd,
+				worktree: input.worktree ?? false,
+				worktreeBranch: null,
+				autoStart: input.autoStart ?? true,
+				dependsOn,
+				status: "draft",
+				blockId: null,
+				note: "",
+				createdAt: now,
+				updatedAt: now,
+				...(input.position !== undefined ? { position: input.position } : {}),
+			};
+
+			const previousGraph = session.graph;
+			session.graph = {
+				...session.graph,
+				nodes: [...session.graph.nodes, newNode],
+			};
+
+			let finalNode = newNode;
+			const allDepsDone = dependsOn.every(
+				(depId) => existingById.get(depId)?.status === "done",
+			);
+			if (newNode.autoStart && allDepsDone) {
+				try {
+					finalNode = await startNodeInSession(session, newNode.id);
+				} catch (err) {
+					session.graph = previousGraph;
+					const message = err instanceof Error ? err.message : String(err);
+					throw new ActionError(500, message);
+				}
+			}
+
+			persistAndBroadcast(session);
+			const latestNode = session.graph.nodes.find((n) => n.id === finalNode.id) ?? finalNode;
+			return {
+				node: latestNode,
+				graph: session.graph,
+			};
+		});
+	};
+
+	const updateThreadOp = async (
+		sessionId: string,
+		targetId: string,
+		input: UpdateNodeInput,
+	): Promise<NodeMutationResponse> => {
+		const session = getSession(sessionId);
+		return runExclusive(session, async () => {
+			const existing = session.graph.nodes.find((n) => n.id === targetId);
+			if (!existing) {
+				throw new ActionError(404, `Node ${targetId} not found`);
+			}
+
+			if (input.dependsOn !== undefined) {
+				const byId = new Map(session.graph.nodes.map((n) => [n.id, n]));
+				for (const depId of input.dependsOn) {
+					if (!byId.has(depId)) {
+						throw new ActionError(400, `Unknown dependency node: ${depId}`);
+					}
+				}
+				const acceptedDeps: string[] = [];
+				let workingNodes = session.graph.nodes.map((n) =>
+					n.id === existing.id ? { ...n, dependsOn: [] } : n,
+				);
+				for (const depId of input.dependsOn) {
+					if (wouldCreateCycle(workingNodes, depId, existing.id)) {
+						throw new ActionError(
+							400,
+							`Adding dependency ${depId} to ${existing.id} would create a cycle`,
+						);
+					}
+					acceptedDeps.push(depId);
+					workingNodes = workingNodes.map((n) =>
+						n.id === existing.id ? { ...n, dependsOn: [...acceptedDeps] } : n,
+					);
+				}
+			}
+
+			const updatedNode = applyNodeUpdates(existing, input, Date.now());
+			session.graph = {
+				...session.graph,
+				nodes: session.graph.nodes.map((n) => (n.id === existing.id ? updatedNode : n)),
+			};
+
+			let resultNode = updatedNode;
+			if (findReadyAutoStartIds(session.graph.nodes).includes(updatedNode.id)) {
+				resultNode = await startNodeInSession(session, updatedNode.id);
+			}
+
+			persistAndBroadcast(session);
+			const latestNode = session.graph.nodes.find((n) => n.id === resultNode.id) ?? resultNode;
+			return {
+				node: latestNode,
+				graph: session.graph,
+			};
+		});
+	};
+
+	const deleteThreadOp = async (sessionId: string, targetId: string): Promise<GraphResponse> => {
+		const session = getSession(sessionId);
+		return runExclusive(session, async () => {
+			const existing = session.graph.nodes.find((n) => n.id === targetId);
+			if (!existing) {
+				throw new ActionError(404, `Node ${targetId} not found`);
+			}
+			const blockIdToClose = existing.blockId;
+			const now = Date.now();
+			const remainingNodes = session.graph.nodes
+				.filter((n) => n.id !== targetId)
+				.map((n) =>
+					n.dependsOn.includes(targetId)
+						? {
+								...n,
+								dependsOn: n.dependsOn.filter((depId) => depId !== targetId),
+								updatedAt: now,
+							}
+						: n,
+				);
+			session.graph = {
+				...session.graph,
+				nodes: remainingNodes,
+				view: {
+					...session.graph.view,
+					dockedNodeId:
+						session.graph.view.dockedNodeId === targetId
+							? null
+							: session.graph.view.dockedNodeId,
+				},
+			};
+			if (blockIdToClose) {
+				session.seenWorking.delete(blockIdToClose);
+				await rex.closeBlock(sessionId, blockIdToClose);
+			}
+			persistAndBroadcast(session);
+			return { graph: session.graph };
+		});
+	};
+
+	const startThreadOp = async (
+		sessionId: string,
+		targetId: string,
+		force: boolean,
+	): Promise<NodeMutationResponse> => {
+		const session = getSession(sessionId);
+		return runExclusive(session, async () => {
+			const existing = session.graph.nodes.find((n) => n.id === targetId);
+			if (!existing) {
+				throw new ActionError(404, `Node ${targetId} not found`);
+			}
+			if (existing.status !== "draft") {
+				throw new ActionError(400, `Node ${targetId} is not in draft status`);
+			}
+			if (!force) {
+				const byId = new Map(session.graph.nodes.map((n) => [n.id, n]));
+				const depsDone = existing.dependsOn.every((depId) => byId.get(depId)?.status === "done");
+				if (!depsDone) {
+					throw new ActionError(400, `Node ${targetId} has unfinished dependencies`);
+				}
+			}
+			const startedNode = await startNodeInSession(session, targetId);
+			persistAndBroadcast(session);
+			const latestNode = session.graph.nodes.find((n) => n.id === startedNode.id) ?? startedNode;
+			return {
+				node: latestNode,
+				graph: session.graph,
+			};
+		});
+	};
+
+	const completeThreadOp = async (
+		sessionId: string,
+		targetId: string,
+		note?: string,
+	): Promise<MarkDoneResponse> => {
+		const session = getSession(sessionId);
+		return runExclusive(session, async () => {
+			const existing = session.graph.nodes.find((n) => n.id === targetId);
+			if (!existing) {
+				throw new ActionError(404, `Node ${targetId} not found`);
+			}
+			const doneNode: ThreadNode = {
+				...existing,
+				status: "done",
+				note: note !== undefined ? note : existing.note,
+				updatedAt: Date.now(),
+			};
+			session.graph = {
+				...session.graph,
+				nodes: session.graph.nodes.map((n) => (n.id === targetId ? doneNode : n)),
+			};
+
+			const readyIds = findReadyAutoStartIds(session.graph.nodes);
+			const startedIds: string[] = [];
+			for (const readyId of readyIds) {
+				await startNodeInSession(session, readyId);
+				startedIds.push(readyId);
+			}
+
+			persistAndBroadcast(session);
+			const latestDoneNode = session.graph.nodes.find((n) => n.id === targetId) ?? doneNode;
+			return {
+				node: latestDoneNode,
+				startedIds,
+				graph: session.graph,
+			};
+		});
+	};
+
+	const dockThreadOp = async (sessionId: string, input: DockInput): Promise<GraphResponse> => {
+		const session = getSession(sessionId);
+		return runExclusive(session, async () => {
+			const nextWindowId =
+				input.windowId !== undefined && input.windowId.length > 0
+					? input.windowId
+					: session.graph.view.windowId;
+			const nextGraphBlockId =
+				input.graphBlockId !== undefined && input.graphBlockId.length > 0
+					? input.graphBlockId
+					: session.graph.view.graphBlockId;
+
+			if (!nextGraphBlockId) {
+				throw new ActionError(400, "graphBlockId is required before docking");
+			}
+
+			const managedBlockIds = new Set<string>();
+			for (const node of session.graph.nodes) {
+				if (node.blockId !== null) {
+					managedBlockIds.add(node.blockId);
+				}
+			}
+
+			if (input.nodeId === null) {
+				await rex.undockGraphWindow({
+					sessionId,
+					windowId: nextWindowId,
+					graphBlockId: nextGraphBlockId,
+					managedBlockIds,
+				});
+				session.graph = {
+					...session.graph,
+					view: {
+						windowId: nextWindowId,
+						graphBlockId: nextGraphBlockId,
+						dockedNodeId: null,
+					},
+				};
+				persistAndBroadcast(session);
+				return { graph: session.graph };
+			}
+
+			const target = session.graph.nodes.find((n) => n.id === input.nodeId);
+			if (!target) {
+				throw new ActionError(404, `Node ${input.nodeId} not found`);
+			}
+			if (!target.blockId) {
+				throw new ActionError(400, `Node ${target.id} has no active block`);
+			}
+
+			await rex.dockBlockBesideGraph({
+				sessionId,
+				windowId: nextWindowId,
+				graphBlockId: nextGraphBlockId,
+				targetBlockId: target.blockId,
+				focus: input.focus ?? false,
+				managedBlockIds,
+			});
+
+			session.graph = {
+				...session.graph,
+				view: {
+					windowId: nextWindowId,
+					graphBlockId: nextGraphBlockId,
+					dockedNodeId: target.id,
+				},
+			};
+			persistAndBroadcast(session);
+			return { graph: session.graph };
+		});
+	};
+
+	const dispatchAppCommandOp = (
+		sessionId: string,
+		cmd: Omit<AppCommandRequest, "requestId">,
+	): Promise<AppCommandResult> => {
+		const session = getSession(sessionId);
+		for (const client of session.sseClients) {
+			if (client.writableEnded || client.destroyed) {
+				session.sseClients.delete(client);
+			}
+		}
+
+		const requestId = `cmd-${randomBytes(4).toString("hex")}`;
+		if (session.sseClients.size === 0) {
+			return Promise.resolve({
+				requestId,
+				ok: false,
+				error: "No browser UI client connected for this session",
+			});
+		}
+
+		const fullRequest: AppCommandRequest = {
+			requestId,
+			action: cmd.action,
+			...(cmd.payload !== undefined ? { payload: cmd.payload } : {}),
+			...(cmd.code !== undefined ? { code: cmd.code } : {}),
+		};
+
+		return new Promise((resolve) => {
+			const timer = setTimeout(() => {
+				session.pendingCommands.delete(requestId);
+				resolve({
+					requestId,
+					ok: false,
+					error: "Timed out waiting for app UI client response",
+				});
+			}, APP_COMMAND_TIMEOUT_MS);
+
+			session.pendingCommands.set(requestId, { resolve, timer });
+
+			const frame = `event: app_command\ndata: ${JSON.stringify(fullRequest)}\n\n`;
+			for (const client of session.sseClients) {
+				if (client.writableEnded || client.destroyed) {
+					session.sseClients.delete(client);
+					continue;
+				}
+				client.write(frame);
+			}
+		});
+	};
+
+	const mcpBackend: McpBackend = {
+		listSessions: () => [...sessions.keys()],
+		getAppState: getAppStateOp,
+		addThread: addThreadOp,
+		updateThread: updateThreadOp,
+		startThread: startThreadOp,
+		completeThread: completeThreadOp,
+		deleteThread: deleteThreadOp,
+		dockThread: dockThreadOp,
+		dispatchAppCommand: dispatchAppCommandOp,
+	};
+
 	const handleRequest = async (
 		req: http.IncomingMessage,
 		res: http.ServerResponse,
@@ -909,6 +1484,37 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 			const url = new URL(req.url ?? "/", "http://127.0.0.1");
 			const pathname = url.pathname;
 			const sessionId = (url.searchParams.get("session") ?? "").trim() || "default";
+
+			if (method === "GET" && pathname === "/mcp") {
+				sendJson(res, 200, getMcpServerMetadata());
+				return;
+			}
+
+			if (method === "POST" && pathname === "/mcp") {
+				const bodyResult = await readRequestBody(req);
+				if (bodyResult.kind === "error" || bodyResult.value === undefined) {
+					const parseErr = makeMcpParseErrorResponse();
+					if (parseErr.kind === "json") {
+						sendJson(res, parseErr.statusCode, parseErr.body);
+					}
+					return;
+				}
+				const traceId = getHeaderValue(req, "x-rex-graph-trace-id");
+				const mcpResult = await handleMcpJsonRpc(bodyResult.value, {
+					backend: mcpBackend,
+					defaultSessionId: sessionId,
+					isDevRequest: isDevModeRequest(req),
+					...(traceId !== undefined ? { traceId } : {}),
+					traceRegistry,
+				});
+				if (mcpResult.kind === "accepted") {
+					res.writeHead(202, CORS_HEADERS);
+					res.end();
+					return;
+				}
+				sendJson(res, mcpResult.statusCode, mcpResult.body);
+				return;
+			}
 
 			if (method === "GET" && pathname === "/api/health") {
 				const payload: HealthResponse = { ok: true, pid: process.pid };
@@ -938,6 +1544,79 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 				};
 				req.on("close", cleanup);
 				res.on("close", cleanup);
+				return;
+			}
+
+			if (method === "POST" && pathname === "/api/ui-state") {
+				const bodyResult = await readRequestBody(req);
+				if (bodyResult.kind === "error") {
+					sendJson(res, 400, { error: bodyResult.message });
+					return;
+				}
+				const parsed = parseUiClientState(bodyResult.value);
+				if (parsed.kind === "error") {
+					sendJson(res, 400, { error: parsed.message });
+					return;
+				}
+				const session = getSession(sessionId);
+				session.uiState = parsed.value;
+				sendJson(res, 200, { ok: true });
+				return;
+			}
+
+			if (method === "POST" && pathname === "/api/app-command-result") {
+				const bodyResult = await readRequestBody(req);
+				if (bodyResult.kind === "error") {
+					sendJson(res, 400, { error: bodyResult.message });
+					return;
+				}
+				const parsed = parseAppCommandResult(bodyResult.value);
+				if (parsed.kind === "error") {
+					sendJson(res, 400, { error: parsed.message });
+					return;
+				}
+				const session = getSession(sessionId);
+				const pending = session.pendingCommands.get(parsed.value.requestId);
+				if (pending) {
+					clearTimeout(pending.timer);
+					session.pendingCommands.delete(parsed.value.requestId);
+					pending.resolve(parsed.value);
+				}
+				sendJson(res, 200, { ok: true });
+				return;
+			}
+
+			if (method === "POST" && pathname === "/api/dev/chat") {
+				if (!isDevModeRequest(req)) {
+					sendJson(res, 403, { error: "Dev AI chat is only enabled in development mode" });
+					return;
+				}
+				const bodyResult = await readRequestBody(req);
+				if (bodyResult.kind === "error") {
+					sendJson(res, 400, { error: bodyResult.message });
+					return;
+				}
+				const parsed = parseDevChatRequest(bodyResult.value);
+				if (parsed.kind === "error") {
+					sendJson(res, 400, { error: parsed.message });
+					return;
+				}
+				const session = getSession(sessionId);
+				if (parsed.value.uiState !== undefined) {
+					session.uiState = parsed.value.uiState;
+				}
+				const response = await runDevChat({
+					backend: mcpBackend,
+					sessionId,
+					messages: parsed.value.messages,
+					serverUrl: resolveServerUrl(),
+					traceRegistry,
+					...(options?.claudeBin !== undefined ? { claudeBin: options.claudeBin } : {}),
+					...(options?.devChatProvider !== undefined
+						? { devChatProvider: options.devChatProvider }
+						: {}),
+				});
+				sendJson(res, 200, response);
 				return;
 			}
 
@@ -980,68 +1659,8 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 					sendJson(res, 400, { error: parsed.message });
 					return;
 				}
-				const session = getSession(sessionId);
-				await runExclusive(session, async () => {
-					const existingById = new Map(session.graph.nodes.map((n) => [n.id, n]));
-					const dependsOn = parsed.value.dependsOn ?? [];
-					for (const depId of dependsOn) {
-						if (!existingById.has(depId)) {
-							sendJson(res, 400, { error: `Unknown dependency node: ${depId}` });
-							return;
-						}
-					}
-
-					const now = Date.now();
-					const id = generateNodeId(new Set(existingById.keys()));
-					const newNode: ThreadNode = {
-						id,
-						title: parsed.value.title,
-						agent: parsed.value.agent ?? "claude",
-						mode: parsed.value.mode ?? "discuss",
-						prompt: parsed.value.prompt ?? "",
-						cwd: parsed.value.cwd ?? session.graph.defaultCwd,
-						worktree: parsed.value.worktree ?? false,
-						worktreeBranch: null,
-						autoStart: parsed.value.autoStart ?? true,
-						dependsOn,
-						status: "draft",
-						blockId: null,
-						note: "",
-						createdAt: now,
-						updatedAt: now,
-						...(parsed.value.position !== undefined ? { position: parsed.value.position } : {}),
-					};
-
-					const previousGraph = session.graph;
-					session.graph = {
-						...session.graph,
-						nodes: [...session.graph.nodes, newNode],
-					};
-
-					let finalNode = newNode;
-					const allDepsDone = dependsOn.every(
-						(depId) => existingById.get(depId)?.status === "done",
-					);
-					if (newNode.autoStart && allDepsDone) {
-						try {
-							finalNode = await startNodeInSession(session, newNode.id);
-						} catch (err) {
-							session.graph = previousGraph;
-							const message = err instanceof Error ? err.message : String(err);
-							sendJson(res, 500, { error: message });
-							return;
-						}
-					}
-
-					persistAndBroadcast(session);
-					const latestNode =
-						session.graph.nodes.find((n) => n.id === finalNode.id) ?? finalNode;
-					const response: NodeMutationResponse = {
-						node: latestNode,
-						graph: session.graph,
-					};
-					sendJson(res, 201, response);
-				});
+				const response = await addThreadOp(sessionId, parsed.value);
+				sendJson(res, 201, response);
 				return;
 			}
 
@@ -1056,81 +1675,8 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 					sendJson(res, 400, { error: parsed.message });
 					return;
 				}
-				const session = getSession(sessionId);
-				await runExclusive(session, async () => {
-					const nextWindowId =
-						parsed.value.windowId !== undefined && parsed.value.windowId.length > 0
-							? parsed.value.windowId
-							: session.graph.view.windowId;
-					const nextGraphBlockId =
-						parsed.value.graphBlockId !== undefined && parsed.value.graphBlockId.length > 0
-							? parsed.value.graphBlockId
-							: session.graph.view.graphBlockId;
-
-					if (!nextGraphBlockId) {
-						sendJson(res, 400, { error: "graphBlockId is required before docking" });
-						return;
-					}
-
-					const managedBlockIds = new Set<string>();
-					for (const node of session.graph.nodes) {
-						if (node.blockId !== null) {
-							managedBlockIds.add(node.blockId);
-						}
-					}
-
-					if (parsed.value.nodeId === null) {
-						await rex.undockGraphWindow({
-							sessionId,
-							windowId: nextWindowId,
-							graphBlockId: nextGraphBlockId,
-							managedBlockIds,
-						});
-						session.graph = {
-							...session.graph,
-							view: {
-								windowId: nextWindowId,
-								graphBlockId: nextGraphBlockId,
-								dockedNodeId: null,
-							},
-						};
-						persistAndBroadcast(session);
-						const response: GraphResponse = { graph: session.graph };
-						sendJson(res, 200, response);
-						return;
-					}
-
-					const target = session.graph.nodes.find((n) => n.id === parsed.value.nodeId);
-					if (!target) {
-						sendJson(res, 404, { error: `Node ${parsed.value.nodeId} not found` });
-						return;
-					}
-					if (!target.blockId) {
-						sendJson(res, 400, { error: `Node ${target.id} has no active block` });
-						return;
-					}
-
-					await rex.dockBlockBesideGraph({
-						sessionId,
-						windowId: nextWindowId,
-						graphBlockId: nextGraphBlockId,
-						targetBlockId: target.blockId,
-						focus: parsed.value.focus ?? false,
-						managedBlockIds,
-					});
-
-					session.graph = {
-						...session.graph,
-						view: {
-							windowId: nextWindowId,
-							graphBlockId: nextGraphBlockId,
-							dockedNodeId: target.id,
-						},
-					};
-					persistAndBroadcast(session);
-					const response: GraphResponse = { graph: session.graph };
-					sendJson(res, 200, response);
-				});
+				const response = await dockThreadOp(sessionId, parsed.value);
+				sendJson(res, 200, response);
 				return;
 			}
 
@@ -1156,103 +1702,14 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 						sendJson(res, 400, { error: parsed.message });
 						return;
 					}
-					const session = getSession(sessionId);
-					await runExclusive(session, async () => {
-						const existing = session.graph.nodes.find((n) => n.id === targetId);
-						if (!existing) {
-							sendJson(res, 404, { error: `Node ${targetId} not found` });
-							return;
-						}
-
-						if (parsed.value.dependsOn !== undefined) {
-							const byId = new Map(session.graph.nodes.map((n) => [n.id, n]));
-							for (const depId of parsed.value.dependsOn) {
-								if (!byId.has(depId)) {
-									sendJson(res, 400, { error: `Unknown dependency node: ${depId}` });
-									return;
-								}
-							}
-							const acceptedDeps: string[] = [];
-							let workingNodes = session.graph.nodes.map((n) =>
-								n.id === existing.id ? { ...n, dependsOn: [] } : n,
-							);
-							for (const depId of parsed.value.dependsOn) {
-								if (wouldCreateCycle(workingNodes, depId, existing.id)) {
-									sendJson(res, 400, {
-										error: `Adding dependency ${depId} to ${existing.id} would create a cycle`,
-									});
-									return;
-								}
-								acceptedDeps.push(depId);
-								workingNodes = workingNodes.map((n) =>
-									n.id === existing.id ? { ...n, dependsOn: [...acceptedDeps] } : n,
-								);
-							}
-						}
-
-						const updatedNode = applyNodeUpdates(existing, parsed.value, Date.now());
-						session.graph = {
-							...session.graph,
-							nodes: session.graph.nodes.map((n) => (n.id === existing.id ? updatedNode : n)),
-						};
-
-						let resultNode = updatedNode;
-						if (findReadyAutoStartIds(session.graph.nodes).includes(updatedNode.id)) {
-							resultNode = await startNodeInSession(session, updatedNode.id);
-						}
-
-						persistAndBroadcast(session);
-						const latestNode =
-							session.graph.nodes.find((n) => n.id === resultNode.id) ?? resultNode;
-						const response: NodeMutationResponse = {
-							node: latestNode,
-							graph: session.graph,
-						};
-						sendJson(res, 200, response);
-					});
+					const response = await updateThreadOp(sessionId, targetId, parsed.value);
+					sendJson(res, 200, response);
 					return;
 				}
 
 				if (!subAction && method === "DELETE") {
-					const session = getSession(sessionId);
-					await runExclusive(session, async () => {
-						const existing = session.graph.nodes.find((n) => n.id === targetId);
-						if (!existing) {
-							sendJson(res, 404, { error: `Node ${targetId} not found` });
-							return;
-						}
-						const blockIdToClose = existing.blockId;
-						const now = Date.now();
-						const remainingNodes = session.graph.nodes
-							.filter((n) => n.id !== targetId)
-							.map((n) =>
-								n.dependsOn.includes(targetId)
-									? {
-											...n,
-											dependsOn: n.dependsOn.filter((depId) => depId !== targetId),
-											updatedAt: now,
-										}
-									: n,
-							);
-						session.graph = {
-							...session.graph,
-							nodes: remainingNodes,
-							view: {
-								...session.graph.view,
-								dockedNodeId:
-									session.graph.view.dockedNodeId === targetId
-										? null
-										: session.graph.view.dockedNodeId,
-							},
-						};
-						if (blockIdToClose) {
-							session.seenWorking.delete(blockIdToClose);
-							await rex.closeBlock(sessionId, blockIdToClose);
-						}
-						persistAndBroadcast(session);
-						const response: GraphResponse = { graph: session.graph };
-						sendJson(res, 200, response);
-					});
+					const response = await deleteThreadOp(sessionId, targetId);
+					sendJson(res, 200, response);
 					return;
 				}
 
@@ -1260,37 +1717,8 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 					await readRequestBody(req);
 					const force =
 						url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
-					const session = getSession(sessionId);
-					await runExclusive(session, async () => {
-						const existing = session.graph.nodes.find((n) => n.id === targetId);
-						if (!existing) {
-							sendJson(res, 404, { error: `Node ${targetId} not found` });
-							return;
-						}
-						if (existing.status !== "draft") {
-							sendJson(res, 400, { error: `Node ${targetId} is not in draft status` });
-							return;
-						}
-						if (!force) {
-							const byId = new Map(session.graph.nodes.map((n) => [n.id, n]));
-							const depsDone = existing.dependsOn.every(
-								(depId) => byId.get(depId)?.status === "done",
-							);
-							if (!depsDone) {
-								sendJson(res, 400, { error: `Node ${targetId} has unfinished dependencies` });
-								return;
-							}
-						}
-						const startedNode = await startNodeInSession(session, targetId);
-						persistAndBroadcast(session);
-						const latestNode =
-							session.graph.nodes.find((n) => n.id === startedNode.id) ?? startedNode;
-						const response: NodeMutationResponse = {
-							node: latestNode,
-							graph: session.graph,
-						};
-						sendJson(res, 200, response);
-					});
+					const response = await startThreadOp(sessionId, targetId, force);
+					sendJson(res, 200, response);
 					return;
 				}
 
@@ -1305,41 +1733,8 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 						sendJson(res, 400, { error: parsed.message });
 						return;
 					}
-					const session = getSession(sessionId);
-					await runExclusive(session, async () => {
-						const existing = session.graph.nodes.find((n) => n.id === targetId);
-						if (!existing) {
-							sendJson(res, 404, { error: `Node ${targetId} not found` });
-							return;
-						}
-						const doneNode: ThreadNode = {
-							...existing,
-							status: "done",
-							note: parsed.value.note !== undefined ? parsed.value.note : existing.note,
-							updatedAt: Date.now(),
-						};
-						session.graph = {
-							...session.graph,
-							nodes: session.graph.nodes.map((n) => (n.id === targetId ? doneNode : n)),
-						};
-
-						const readyIds = findReadyAutoStartIds(session.graph.nodes);
-						const startedIds: string[] = [];
-						for (const readyId of readyIds) {
-							await startNodeInSession(session, readyId);
-							startedIds.push(readyId);
-						}
-
-						persistAndBroadcast(session);
-						const latestDoneNode =
-							session.graph.nodes.find((n) => n.id === targetId) ?? doneNode;
-						const response: MarkDoneResponse = {
-							node: latestDoneNode,
-							startedIds,
-							graph: session.graph,
-						};
-						sendJson(res, 200, response);
-					});
+					const response = await completeThreadOp(sessionId, targetId, parsed.value.note);
+					sendJson(res, 200, response);
 					return;
 				}
 			}
@@ -1354,9 +1749,10 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 
 			sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
 		} catch (error) {
+			const statusCode = error instanceof ActionError ? error.statusCode : 500;
 			const message = error instanceof Error ? error.message : String(error);
 			if (!res.headersSent) {
-				sendJson(res, 500, { error: message });
+				sendJson(res, statusCode, { error: message });
 			} else if (!res.writableEnded) {
 				res.end();
 			}
@@ -1395,6 +1791,15 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 		for (const session of sessions.values()) {
 			session.subscription?.close();
 			session.subscription = null;
+			for (const [requestId, pending] of session.pendingCommands.entries()) {
+				clearTimeout(pending.timer);
+				pending.resolve({
+					requestId,
+					ok: false,
+					error: "Server closing",
+				});
+			}
+			session.pendingCommands.clear();
 			for (const client of session.sseClients) {
 				if (!client.writableEnded) {
 					client.end();

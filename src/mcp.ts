@@ -1,0 +1,1333 @@
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { buildRexEnv } from "./rex.js";
+import {
+	AGENT_KINDS,
+	APP_COMMAND_ACTIONS,
+	type AppCommandAction,
+	type AppCommandRequest,
+	type AppCommandResult,
+	type CreateNodeInput,
+	type DerivedNodeView,
+	type DevChatMessage,
+	type DevChatResponse,
+	type DevChatToolTrace,
+	type DockInput,
+	type GraphState,
+	type NodePosition,
+	THREAD_MODES,
+	type ThreadNode,
+	type UiClientState,
+	type UpdateNodeInput,
+	isAgentKind,
+	isAppCommandAction,
+	isThreadMode,
+} from "./types.js";
+
+export interface AppStateSnapshot {
+	readonly graph: GraphState;
+	readonly views: Record<string, DerivedNodeView>;
+	readonly uiState: UiClientState | null;
+}
+
+export interface McpBackend {
+	listSessions(): string[];
+	getAppState(sessionId: string): AppStateSnapshot;
+	addThread(
+		sessionId: string,
+		input: CreateNodeInput,
+	): Promise<{ node: ThreadNode; graph: GraphState }>;
+	updateThread(
+		sessionId: string,
+		nodeId: string,
+		input: UpdateNodeInput,
+	): Promise<{ node: ThreadNode; graph: GraphState }>;
+	startThread(
+		sessionId: string,
+		nodeId: string,
+		force: boolean,
+	): Promise<{ node: ThreadNode; graph: GraphState }>;
+	completeThread(
+		sessionId: string,
+		nodeId: string,
+		note?: string,
+	): Promise<{ node: ThreadNode; startedIds: readonly string[]; graph: GraphState }>;
+	deleteThread(sessionId: string, nodeId: string): Promise<{ graph: GraphState }>;
+	dockThread(sessionId: string, input: DockInput): Promise<{ graph: GraphState }>;
+	dispatchAppCommand(
+		sessionId: string,
+		cmd: Omit<AppCommandRequest, "requestId">,
+	): Promise<AppCommandResult>;
+}
+
+export interface McpToolDefinition {
+	readonly name: string;
+	readonly description: string;
+	readonly inputSchema: Record<string, unknown>;
+}
+
+export interface McpResourceDefinition {
+	readonly uri: string;
+	readonly name: string;
+	readonly description: string;
+	readonly mimeType: string;
+}
+
+export interface McpToolExecutionResult {
+	readonly data: unknown;
+	readonly isError: boolean;
+}
+
+export interface McpTraceRegistry {
+	register(traceId: string): void;
+	record(traceId: string, entry: DevChatToolTrace): void;
+	consume(traceId: string): DevChatToolTrace[];
+	remove(traceId: string): void;
+}
+
+export interface DevChatProviderContext {
+	readonly sessionId: string;
+	readonly systemPrompt: string;
+	readonly messages: readonly DevChatMessage[];
+	readonly appState: AppStateSnapshot;
+	readonly serverUrl: string;
+	readonly tools: readonly McpToolDefinition[];
+	readonly callTool: (name: string, args: Record<string, unknown>) => Promise<McpToolExecutionResult>;
+}
+
+export interface DevChatProviderResult {
+	readonly reply: string;
+	readonly provider?: string;
+	readonly toolCalls?: readonly DevChatToolTrace[];
+}
+
+export type DevChatProvider = (context: DevChatProviderContext) => Promise<DevChatProviderResult>;
+
+export interface McpRequestContext {
+	readonly backend: McpBackend;
+	readonly defaultSessionId: string;
+	readonly isDevRequest: boolean;
+	readonly traceId?: string;
+	readonly traceRegistry?: McpTraceRegistry;
+}
+
+export type McpHttpResult =
+	| { readonly kind: "accepted" }
+	| { readonly kind: "json"; readonly statusCode: number; readonly body: Record<string, unknown> };
+
+export interface RunDevChatOptions {
+	readonly backend: McpBackend;
+	readonly sessionId: string;
+	readonly messages: readonly DevChatMessage[];
+	readonly serverUrl: string;
+	readonly traceRegistry: McpTraceRegistry;
+	readonly claudeBin?: string;
+	readonly devChatProvider?: DevChatProvider;
+}
+
+interface JsonRpcErrorObject {
+	readonly code: number;
+	readonly message: string;
+}
+
+type JsonRpcId = string | number | null;
+
+const MAX_TOOL_ROUNDS = 6;
+const CLAUDE_TIMEOUT_MS = 90_000;
+const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514";
+const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
+
+export const MCP_TOOLS: readonly McpToolDefinition[] = [
+	{
+		name: "get_app_state",
+		description:
+			"Inspect the live Rex Graph session state, including all thread nodes, derived views, docked node, and connected UI client state.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				sessionId: {
+					type: "string",
+					description: "Optional session ID. Defaults to the current session.",
+				},
+			},
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "add_thread",
+		description: "Create a new thread node in the Rex Graph DAG.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				title: { type: "string", description: "Short title for the thread node." },
+				agent: {
+					type: "string",
+					enum: [...AGENT_KINDS],
+					description: "Coding agent to run in this thread.",
+				},
+				mode: {
+					type: "string",
+					enum: [...THREAD_MODES],
+					description: "Thread execution mode (discuss or build).",
+				},
+				prompt: { type: "string", description: "Initial task prompt for the thread." },
+				cwd: { type: "string", description: "Working directory for the thread." },
+				worktree: {
+					type: "boolean",
+					description: "Create an isolated git worktree when starting.",
+				},
+				autoStart: {
+					type: "boolean",
+					description: "Automatically start the thread once all dependencies are done.",
+				},
+				dependsOn: {
+					type: "array",
+					items: { type: "string" },
+					description: "Upstream node IDs that must complete before this thread starts.",
+				},
+				sessionId: {
+					type: "string",
+					description: "Optional session ID. Defaults to the current session.",
+				},
+			},
+			required: ["title"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "update_thread",
+		description: "Update metadata, dependencies, note, or canvas position of an existing thread node.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				nodeId: { type: "string", description: "ID of the thread node to update." },
+				title: { type: "string", description: "Updated title." },
+				agent: {
+					type: "string",
+					enum: [...AGENT_KINDS],
+					description: "Updated agent kind.",
+				},
+				mode: {
+					type: "string",
+					enum: [...THREAD_MODES],
+					description: "Updated thread mode.",
+				},
+				prompt: { type: "string", description: "Updated prompt text." },
+				cwd: { type: "string", description: "Updated working directory." },
+				worktree: { type: "boolean", description: "Updated worktree flag." },
+				autoStart: { type: "boolean", description: "Updated autoStart flag." },
+				dependsOn: {
+					type: "array",
+					items: { type: "string" },
+					description: "Replacement list of upstream dependency node IDs.",
+				},
+				note: { type: "string", description: "Updated completion or status note." },
+				position: {
+					oneOf: [
+						{
+							type: "object",
+							properties: {
+								x: { type: "number" },
+								y: { type: "number" },
+							},
+							required: ["x", "y"],
+							additionalProperties: false,
+						},
+						{ type: "null" },
+					],
+					description: "Manual canvas position or null to clear manual placement.",
+				},
+				sessionId: {
+					type: "string",
+					description: "Optional session ID. Defaults to the current session.",
+				},
+			},
+			required: ["nodeId"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "start_thread",
+		description: "Start a draft thread node in Rex, optionally bypassing unfinished dependencies with force.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				nodeId: { type: "string", description: "ID of the draft thread node to start." },
+				force: {
+					type: "boolean",
+					description: "Start even if upstream dependencies are not yet done.",
+				},
+				sessionId: {
+					type: "string",
+					description: "Optional session ID. Defaults to the current session.",
+				},
+			},
+			required: ["nodeId"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "complete_thread",
+		description:
+			"Mark a thread node as done with an optional summary note, automatically starting ready downstream autoStart threads.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				nodeId: { type: "string", description: "ID of the thread node to mark done." },
+				note: { type: "string", description: "Optional completion summary note." },
+				sessionId: {
+					type: "string",
+					description: "Optional session ID. Defaults to the current session.",
+				},
+			},
+			required: ["nodeId"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "delete_thread",
+		description: "Delete a thread node from the graph and close its Rex block if active.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				nodeId: { type: "string", description: "ID of the thread node to delete." },
+				sessionId: {
+					type: "string",
+					description: "Optional session ID. Defaults to the current session.",
+				},
+			},
+			required: ["nodeId"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "dock_thread",
+		description: "Dock an active thread terminal beside the graph view, or pass null to undock.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				nodeId: {
+					type: ["string", "null"],
+					description: "Active thread node ID to dock, or null to undock.",
+				},
+				focus: {
+					type: "boolean",
+					description: "Whether to focus the docked terminal block.",
+				},
+				sessionId: {
+					type: "string",
+					description: "Optional session ID. Defaults to the current session.",
+				},
+			},
+			required: ["nodeId"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "run_app_action",
+		description:
+			"Dispatch a live UI action to the connected Rex Graph browser app (filters, selection, layout, viewport, or eval_js in dev mode).",
+		inputSchema: {
+			type: "object",
+			properties: {
+				action: {
+					type: "string",
+					enum: [...APP_COMMAND_ACTIONS],
+					description: "App action to execute in the connected UI.",
+				},
+				payload: {
+					type: "object",
+					description: "Optional action-specific JSON payload.",
+				},
+				code: {
+					type: "string",
+					description: "JavaScript snippet to evaluate when action is eval_js (dev mode only).",
+				},
+				sessionId: {
+					type: "string",
+					description: "Optional session ID. Defaults to the current session.",
+				},
+			},
+			required: ["action"],
+			additionalProperties: false,
+		},
+	},
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isNodePosition(value: unknown): value is NodePosition {
+	return (
+		isRecord(value) &&
+		typeof value.x === "number" &&
+		Number.isFinite(value.x) &&
+		typeof value.y === "number" &&
+		Number.isFinite(value.y)
+	);
+}
+
+function isJsonRpcId(value: unknown): value is JsonRpcId {
+	return value === null || typeof value === "string" || typeof value === "number";
+}
+
+function resolveSessionId(args: Record<string, unknown>, fallback: string): string {
+	if (typeof args.sessionId === "string" && args.sessionId.trim().length > 0) {
+		return args.sessionId.trim();
+	}
+	return fallback;
+}
+
+export function createMcpTraceRegistry(): McpTraceRegistry {
+	const traces = new Map<string, DevChatToolTrace[]>();
+	return {
+		register(traceId: string): void {
+			traces.set(traceId, []);
+		},
+		record(traceId: string, entry: DevChatToolTrace): void {
+			const list = traces.get(traceId);
+			if (list) {
+				list.push(entry);
+			}
+		},
+		consume(traceId: string): DevChatToolTrace[] {
+			const list = traces.get(traceId);
+			traces.delete(traceId);
+			return list ? [...list] : [];
+		},
+		remove(traceId: string): void {
+			traces.delete(traceId);
+		},
+	};
+}
+
+export function getMcpServerMetadata(): Record<string, unknown> {
+	return {
+		name: "rex-graph",
+		protocol: "mcp-streamable-http",
+		endpoint: "/mcp",
+		tools: MCP_TOOLS.map((tool) => tool.name),
+	};
+}
+
+export function listMcpResources(
+	backend: McpBackend,
+	defaultSessionId: string,
+): McpResourceDefinition[] {
+	const known = backend.listSessions();
+	const sessionIds = known.length > 0 ? known : [defaultSessionId];
+	return [
+		{
+			uri: "rex-graph://sessions",
+			name: "Rex Graph Sessions",
+			description: "Known Rex Graph session IDs",
+			mimeType: "application/json",
+		},
+		...sessionIds.map((sessionId) => ({
+			uri: `rex-graph://session/${encodeURIComponent(sessionId)}/state`,
+			name: `Rex Graph Session State (${sessionId})`,
+			description: `Live graph state, derived node views, and UI client state for session ${sessionId}`,
+			mimeType: "application/json",
+		})),
+	];
+}
+
+export function readMcpResource(
+	backend: McpBackend,
+	defaultSessionId: string,
+	uri: string,
+): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly message: string } {
+	if (uri === "rex-graph://sessions") {
+		const known = backend.listSessions();
+		const sessionIds = known.length > 0 ? known : [defaultSessionId];
+		return {
+			ok: true,
+			text: JSON.stringify({ sessions: sessionIds }, null, 2),
+		};
+	}
+
+	const match = /^rex-graph:\/\/session\/([^/]+)\/state$/.exec(uri);
+	if (match && match[1]) {
+		let decodedSessionId: string;
+		try {
+			decodedSessionId = decodeURIComponent(match[1]);
+		} catch {
+			return { ok: false, message: `Malformed session ID in resource URI: ${uri}` };
+		}
+		const state = backend.getAppState(decodedSessionId);
+		return {
+			ok: true,
+			text: JSON.stringify(state, null, 2),
+		};
+	}
+
+	return { ok: false, message: `Unknown resource URI: ${uri}` };
+}
+
+function parseAddThreadArgs(
+	args: Record<string, unknown>,
+): { readonly ok: true; readonly input: CreateNodeInput } | { readonly ok: false; readonly error: string } {
+	if (typeof args.title !== "string" || args.title.trim().length === 0) {
+		return { ok: false, error: "title must be a non-empty string" };
+	}
+	if (args.agent !== undefined && !isAgentKind(args.agent)) {
+		return { ok: false, error: "Invalid agent kind" };
+	}
+	if (args.mode !== undefined && !isThreadMode(args.mode)) {
+		return { ok: false, error: "Invalid thread mode" };
+	}
+	if (args.prompt !== undefined && typeof args.prompt !== "string") {
+		return { ok: false, error: "prompt must be a string" };
+	}
+	if (args.cwd !== undefined && (typeof args.cwd !== "string" || args.cwd.trim().length === 0)) {
+		return { ok: false, error: "cwd must be a non-empty string" };
+	}
+	if (args.worktree !== undefined && typeof args.worktree !== "boolean") {
+		return { ok: false, error: "worktree must be a boolean" };
+	}
+	if (args.autoStart !== undefined && typeof args.autoStart !== "boolean") {
+		return { ok: false, error: "autoStart must be a boolean" };
+	}
+	if (args.dependsOn !== undefined && !isStringArray(args.dependsOn)) {
+		return { ok: false, error: "dependsOn must be an array of node IDs" };
+	}
+	return {
+		ok: true,
+		input: {
+			title: args.title.trim(),
+			...(args.agent !== undefined ? { agent: args.agent } : {}),
+			...(args.mode !== undefined ? { mode: args.mode } : {}),
+			...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
+			...(args.cwd !== undefined ? { cwd: args.cwd.trim() } : {}),
+			...(args.worktree !== undefined ? { worktree: args.worktree } : {}),
+			...(args.autoStart !== undefined ? { autoStart: args.autoStart } : {}),
+			...(args.dependsOn !== undefined ? { dependsOn: [...new Set(args.dependsOn)] } : {}),
+		},
+	};
+}
+
+function parseUpdateThreadArgs(
+	args: Record<string, unknown>,
+):
+	| { readonly ok: true; readonly nodeId: string; readonly input: UpdateNodeInput }
+	| { readonly ok: false; readonly error: string } {
+	if (typeof args.nodeId !== "string" || args.nodeId.trim().length === 0) {
+		return { ok: false, error: "nodeId must be a non-empty string" };
+	}
+	if (args.title !== undefined && (typeof args.title !== "string" || args.title.trim().length === 0)) {
+		return { ok: false, error: "title must be a non-empty string" };
+	}
+	if (args.agent !== undefined && !isAgentKind(args.agent)) {
+		return { ok: false, error: "Invalid agent kind" };
+	}
+	if (args.mode !== undefined && !isThreadMode(args.mode)) {
+		return { ok: false, error: "Invalid thread mode" };
+	}
+	if (args.prompt !== undefined && typeof args.prompt !== "string") {
+		return { ok: false, error: "prompt must be a string" };
+	}
+	if (args.cwd !== undefined && (typeof args.cwd !== "string" || args.cwd.trim().length === 0)) {
+		return { ok: false, error: "cwd must be a non-empty string" };
+	}
+	if (args.worktree !== undefined && typeof args.worktree !== "boolean") {
+		return { ok: false, error: "worktree must be a boolean" };
+	}
+	if (args.autoStart !== undefined && typeof args.autoStart !== "boolean") {
+		return { ok: false, error: "autoStart must be a boolean" };
+	}
+	if (args.dependsOn !== undefined && !isStringArray(args.dependsOn)) {
+		return { ok: false, error: "dependsOn must be an array of node IDs" };
+	}
+	if (args.note !== undefined && typeof args.note !== "string") {
+		return { ok: false, error: "note must be a string" };
+	}
+	let position: NodePosition | null | undefined;
+	if (args.position !== undefined) {
+		if (args.position === null) {
+			position = null;
+		} else if (isNodePosition(args.position)) {
+			position = { x: args.position.x, y: args.position.y };
+		} else {
+			return { ok: false, error: "position must be null or contain finite x and y numbers" };
+		}
+	}
+	return {
+		ok: true,
+		nodeId: args.nodeId.trim(),
+		input: {
+			...(args.title !== undefined ? { title: args.title.trim() } : {}),
+			...(args.agent !== undefined ? { agent: args.agent } : {}),
+			...(args.mode !== undefined ? { mode: args.mode } : {}),
+			...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
+			...(args.cwd !== undefined ? { cwd: args.cwd.trim() } : {}),
+			...(args.worktree !== undefined ? { worktree: args.worktree } : {}),
+			...(args.autoStart !== undefined ? { autoStart: args.autoStart } : {}),
+			...(args.dependsOn !== undefined ? { dependsOn: [...new Set(args.dependsOn)] } : {}),
+			...(args.note !== undefined ? { note: args.note } : {}),
+			...(position !== undefined ? { position } : {}),
+		},
+	};
+}
+
+export async function executeMcpTool(
+	name: string,
+	args: Record<string, unknown>,
+	ctx: McpRequestContext,
+): Promise<McpToolExecutionResult> {
+	const sessionId = resolveSessionId(args, ctx.defaultSessionId);
+	try {
+		switch (name) {
+			case "get_app_state": {
+				const state = ctx.backend.getAppState(sessionId);
+				return { data: state, isError: false };
+			}
+			case "add_thread": {
+				const parsed = parseAddThreadArgs(args);
+				if (!parsed.ok) {
+					return { data: { error: parsed.error }, isError: true };
+				}
+				const result = await ctx.backend.addThread(sessionId, parsed.input);
+				return { data: result, isError: false };
+			}
+			case "update_thread": {
+				const parsed = parseUpdateThreadArgs(args);
+				if (!parsed.ok) {
+					return { data: { error: parsed.error }, isError: true };
+				}
+				const result = await ctx.backend.updateThread(sessionId, parsed.nodeId, parsed.input);
+				return { data: result, isError: false };
+			}
+			case "start_thread": {
+				if (typeof args.nodeId !== "string" || args.nodeId.trim().length === 0) {
+					return { data: { error: "nodeId must be a non-empty string" }, isError: true };
+				}
+				if (args.force !== undefined && typeof args.force !== "boolean") {
+					return { data: { error: "force must be a boolean" }, isError: true };
+				}
+				const result = await ctx.backend.startThread(
+					sessionId,
+					args.nodeId.trim(),
+					args.force ?? false,
+				);
+				return { data: result, isError: false };
+			}
+			case "complete_thread": {
+				if (typeof args.nodeId !== "string" || args.nodeId.trim().length === 0) {
+					return { data: { error: "nodeId must be a non-empty string" }, isError: true };
+				}
+				if (args.note !== undefined && typeof args.note !== "string") {
+					return { data: { error: "note must be a string" }, isError: true };
+				}
+				const result = await ctx.backend.completeThread(sessionId, args.nodeId.trim(), args.note);
+				return { data: result, isError: false };
+			}
+			case "delete_thread": {
+				if (typeof args.nodeId !== "string" || args.nodeId.trim().length === 0) {
+					return { data: { error: "nodeId must be a non-empty string" }, isError: true };
+				}
+				const result = await ctx.backend.deleteThread(sessionId, args.nodeId.trim());
+				return { data: result, isError: false };
+			}
+			case "dock_thread": {
+				if (args.nodeId !== null && typeof args.nodeId !== "string") {
+					return { data: { error: "nodeId must be a string or null" }, isError: true };
+				}
+				if (args.focus !== undefined && typeof args.focus !== "boolean") {
+					return { data: { error: "focus must be a boolean" }, isError: true };
+				}
+				const dockInput: DockInput = {
+					nodeId: args.nodeId,
+					...(args.focus !== undefined ? { focus: args.focus } : {}),
+				};
+				const result = await ctx.backend.dockThread(sessionId, dockInput);
+				return { data: result, isError: false };
+			}
+			case "run_app_action": {
+				if (!isAppCommandAction(args.action)) {
+					return { data: { error: "Invalid app command action" }, isError: true };
+				}
+				const action: AppCommandAction = args.action;
+				if (action === "eval_js" && !ctx.isDevRequest) {
+					return {
+						data: { error: "eval_js is only allowed in development mode" },
+						isError: true,
+					};
+				}
+				if (args.payload !== undefined && !isRecord(args.payload)) {
+					return { data: { error: "payload must be an object" }, isError: true };
+				}
+				if (args.code !== undefined && typeof args.code !== "string") {
+					return { data: { error: "code must be a string" }, isError: true };
+				}
+				if (action === "eval_js" && (args.code === undefined || args.code.trim().length === 0)) {
+					return { data: { error: "code must be a non-empty string for eval_js" }, isError: true };
+				}
+				const cmd: Omit<AppCommandRequest, "requestId"> = {
+					action,
+					...(args.payload !== undefined ? { payload: args.payload } : {}),
+					...(args.code !== undefined ? { code: args.code } : {}),
+				};
+				const result = await ctx.backend.dispatchAppCommand(sessionId, cmd);
+				return { data: result, isError: !result.ok };
+			}
+			default:
+				return { data: { error: `Unknown tool: ${name}` }, isError: true };
+		}
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		return { data: { error: message }, isError: true };
+	}
+}
+
+function makeJsonRpcSuccess(id: JsonRpcId, result: unknown): McpHttpResult {
+	return {
+		kind: "json",
+		statusCode: 200,
+		body: {
+			jsonrpc: "2.0",
+			id,
+			result,
+		},
+	};
+}
+
+function makeJsonRpcError(
+	id: JsonRpcId,
+	error: JsonRpcErrorObject,
+	statusCode = 200,
+): McpHttpResult {
+	return {
+		kind: "json",
+		statusCode,
+		body: {
+			jsonrpc: "2.0",
+			id,
+			error,
+		},
+	};
+}
+
+export async function handleMcpJsonRpc(
+	rawBody: unknown,
+	ctx: McpRequestContext,
+): Promise<McpHttpResult> {
+	if (!isRecord(rawBody)) {
+		return makeJsonRpcError(null, { code: -32600, message: "Invalid JSON-RPC request" }, 400);
+	}
+
+	const hasId = "id" in rawBody && rawBody.id !== undefined;
+	const id: JsonRpcId = hasId && isJsonRpcId(rawBody.id) ? rawBody.id : null;
+
+	if (typeof rawBody.method !== "string" || rawBody.method.length === 0) {
+		return makeJsonRpcError(id, { code: -32600, message: "Missing JSON-RPC method" }, 400);
+	}
+
+	const method = rawBody.method;
+	const params = rawBody.params;
+
+	if (method === "notifications/initialized" && !hasId) {
+		return { kind: "accepted" };
+	}
+
+	if (!hasId && method.startsWith("notifications/")) {
+		return { kind: "accepted" };
+	}
+
+	switch (method) {
+		case "initialize":
+			return makeJsonRpcSuccess(id, {
+				protocolVersion: "2025-03-26",
+				capabilities: {
+					tools: {},
+					resources: {},
+				},
+				serverInfo: {
+					name: "rex-graph",
+					version: "0.1.0",
+				},
+			});
+		case "ping":
+			return makeJsonRpcSuccess(id, {});
+		case "tools/list":
+			return makeJsonRpcSuccess(id, { tools: MCP_TOOLS });
+		case "tools/call": {
+			if (!isRecord(params) || typeof params.name !== "string" || params.name.length === 0) {
+				return makeJsonRpcError(id, { code: -32602, message: "tools/call requires params.name" });
+			}
+			let toolArgs: Record<string, unknown> = {};
+			if (params.arguments !== undefined) {
+				if (!isRecord(params.arguments)) {
+					return makeJsonRpcError(id, {
+						code: -32602,
+						message: "tools/call params.arguments must be an object",
+					});
+				}
+				toolArgs = params.arguments;
+			}
+			const execution = await executeMcpTool(params.name, toolArgs, ctx);
+			if (ctx.traceId && ctx.traceRegistry) {
+				ctx.traceRegistry.record(ctx.traceId, {
+					name: params.name,
+					args: toolArgs,
+					result: execution.data,
+					...(execution.isError ? { isError: true } : {}),
+				});
+			}
+			return makeJsonRpcSuccess(id, {
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify(execution.data, null, 2),
+					},
+				],
+				isError: execution.isError,
+			});
+		}
+		case "resources/list":
+			return makeJsonRpcSuccess(id, {
+				resources: listMcpResources(ctx.backend, ctx.defaultSessionId),
+			});
+		case "resources/read": {
+			if (!isRecord(params) || typeof params.uri !== "string" || params.uri.length === 0) {
+				return makeJsonRpcError(id, { code: -32602, message: "resources/read requires params.uri" });
+			}
+			const readResult = readMcpResource(ctx.backend, ctx.defaultSessionId, params.uri);
+			if (!readResult.ok) {
+				return makeJsonRpcError(id, { code: -32602, message: readResult.message });
+			}
+			return makeJsonRpcSuccess(id, {
+				contents: [
+					{
+						uri: params.uri,
+						mimeType: "application/json",
+						text: readResult.text,
+					},
+				],
+			});
+		}
+		default:
+			return makeJsonRpcError(id, { code: -32601, message: `Method not found: ${method}` });
+	}
+}
+
+export function makeMcpParseErrorResponse(): McpHttpResult {
+	return makeJsonRpcError(null, { code: -32700, message: "Parse error: invalid JSON" }, 400);
+}
+
+export function buildDevChatSystemPrompt(sessionId: string, appState: AppStateSnapshot): string {
+	const stateSummary = {
+		sessionId,
+		uiState: appState.uiState,
+		dockedNodeId: appState.graph.view.dockedNodeId,
+		nodes: appState.graph.nodes.map((node) => {
+			const view = appState.views[node.id];
+			return {
+				id: node.id,
+				title: node.title,
+				status: node.status,
+				headerKind: view?.headerKind ?? null,
+				pillLabel: view?.pillLabel ?? null,
+				mode: node.mode,
+				agent: node.agent,
+				dependsOn: node.dependsOn,
+				unblocksCount: view?.unblocksCount ?? 0,
+				note: node.note,
+				prompt: node.prompt,
+			};
+		}),
+	};
+
+	return [
+		"You are the Rex Graph development assistant embedded inside the live Rex Graph app.",
+		"Use the provided tools to inspect state, create/update/start/complete/delete/dock thread nodes, or dispatch UI actions via run_app_action.",
+		"Supported run_app_action actions: set_status_filter, set_root_filter, select_node, open_composer, close_panel, auto_layout, fit_view, and eval_js (for inspecting or running JS in the live app context).",
+		"Be concise and report concrete state changes you performed.",
+		"",
+		"Current application state snapshot:",
+		JSON.stringify(stateSummary, null, 2),
+	].join("\n");
+}
+
+function resolveAnthropicMessagesUrl(baseUrl: string | undefined): string {
+	const trimmed = (baseUrl ?? "https://api.anthropic.com").trim().replace(/\/+$/, "");
+	if (trimmed.endsWith("/v1/messages")) {
+		return trimmed;
+	}
+	if (trimmed.endsWith("/v1")) {
+		return `${trimmed}/messages`;
+	}
+	return `${trimmed}/v1/messages`;
+}
+
+function resolveOpenAiChatCompletionsUrl(baseUrl: string | undefined): string {
+	const trimmed = (baseUrl ?? "https://api.openai.com/v1").trim().replace(/\/+$/, "");
+	if (trimmed.endsWith("/chat/completions")) {
+		return trimmed;
+	}
+	if (trimmed.endsWith("/v1")) {
+		return `${trimmed}/chat/completions`;
+	}
+	return `${trimmed}/v1/chat/completions`;
+}
+
+async function runAnthropicDevChat(
+	apiKey: string,
+	systemPrompt: string,
+	messages: readonly DevChatMessage[],
+	sessionId: string,
+	backend: McpBackend,
+): Promise<DevChatResponse> {
+	const url = resolveAnthropicMessagesUrl(process.env.REX_GRAPH_ANTHROPIC_BASE_URL);
+	const model = (process.env.REX_GRAPH_ANTHROPIC_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL;
+	const tools = MCP_TOOLS.map((tool) => ({
+		name: tool.name,
+		description: tool.description,
+		input_schema: tool.inputSchema,
+	}));
+	const conversation: Array<Record<string, unknown>> = messages.map((msg) => ({
+		role: msg.role,
+		content: msg.content,
+	}));
+	const toolCalls: DevChatToolTrace[] = [];
+	let lastText = "";
+
+	for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+		const response = await fetch(url, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"x-api-key": apiKey,
+				"anthropic-version": "2023-06-01",
+			},
+			body: JSON.stringify({
+				model,
+				max_tokens: 2048,
+				system: systemPrompt,
+				tools,
+				messages: conversation,
+			}),
+		});
+		if (!response.ok) {
+			const errorText = await response.text();
+			throw new Error(`Anthropic API error (${response.status}): ${errorText.slice(0, 500)}`);
+		}
+
+		const raw: unknown = await response.json();
+		if (!isRecord(raw) || !Array.isArray(raw.content)) {
+			throw new Error("Unexpected Anthropic API response shape");
+		}
+
+		const textBlocks: string[] = [];
+		const toolUseBlocks: Array<{
+			readonly id: string;
+			readonly name: string;
+			readonly input: Record<string, unknown>;
+		}> = [];
+
+		for (const block of raw.content) {
+			if (!isRecord(block) || typeof block.type !== "string") {
+				continue;
+			}
+			if (block.type === "text" && typeof block.text === "string") {
+				textBlocks.push(block.text);
+			} else if (
+				block.type === "tool_use" &&
+				typeof block.id === "string" &&
+				typeof block.name === "string"
+			) {
+				toolUseBlocks.push({
+					id: block.id,
+					name: block.name,
+					input: isRecord(block.input) ? block.input : {},
+				});
+			}
+		}
+
+		if (textBlocks.length > 0) {
+			lastText = textBlocks.join("\n").trim();
+		}
+
+		if (toolUseBlocks.length === 0) {
+			return {
+				reply: lastText,
+				provider: "anthropic",
+				toolCalls,
+				graph: backend.getAppState(sessionId).graph,
+			};
+		}
+
+		conversation.push({
+			role: "assistant",
+			content: raw.content,
+		});
+
+		const toolResults: Array<Record<string, unknown>> = [];
+		for (const block of toolUseBlocks) {
+			const execution = await executeMcpTool(block.name, block.input, {
+				backend,
+				defaultSessionId: sessionId,
+				isDevRequest: true,
+			});
+			toolCalls.push({
+				name: block.name,
+				args: block.input,
+				result: execution.data,
+				...(execution.isError ? { isError: true } : {}),
+			});
+			toolResults.push({
+				type: "tool_result",
+				tool_use_id: block.id,
+				content: JSON.stringify(execution.data),
+				...(execution.isError ? { is_error: true } : {}),
+			});
+		}
+
+		conversation.push({
+			role: "user",
+			content: toolResults,
+		});
+	}
+
+	return {
+		reply: lastText || "Completed tool execution.",
+		provider: "anthropic",
+		toolCalls,
+		graph: backend.getAppState(sessionId).graph,
+	};
+}
+
+function parseJsonArgsObject(rawArguments: string): Record<string, unknown> {
+	const trimmed = rawArguments.trim();
+	if (trimmed.length === 0) {
+		return {};
+	}
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		return isRecord(parsed) ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+async function runOpenAiDevChat(
+	apiKey: string,
+	systemPrompt: string,
+	messages: readonly DevChatMessage[],
+	sessionId: string,
+	backend: McpBackend,
+): Promise<DevChatResponse> {
+	const url = resolveOpenAiChatCompletionsUrl(process.env.REX_GRAPH_OPENAI_BASE_URL);
+	const model = (process.env.REX_GRAPH_OPENAI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL;
+	const tools = MCP_TOOLS.map((tool) => ({
+		type: "function",
+		function: {
+			name: tool.name,
+			description: tool.description,
+			parameters: tool.inputSchema,
+		},
+	}));
+	const conversation: Array<Record<string, unknown>> = [
+		{ role: "system", content: systemPrompt },
+		...messages.map((msg) => ({
+			role: msg.role,
+			content: msg.content,
+		})),
+	];
+	const toolCalls: DevChatToolTrace[] = [];
+	let lastText = "";
+
+	for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+		const response = await fetch(url, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${apiKey}`,
+			},
+			body: JSON.stringify({
+				model,
+				messages: conversation,
+				tools,
+			}),
+		});
+		if (!response.ok) {
+			const errorText = await response.text();
+			throw new Error(`OpenAI API error (${response.status}): ${errorText.slice(0, 500)}`);
+		}
+
+		const raw: unknown = await response.json();
+		if (!isRecord(raw) || !Array.isArray(raw.choices) || raw.choices.length === 0) {
+			throw new Error("Unexpected OpenAI API response shape");
+		}
+		const firstChoice = raw.choices[0];
+		if (!isRecord(firstChoice) || !isRecord(firstChoice.message)) {
+			throw new Error("Missing message in OpenAI API response");
+		}
+
+		const message = firstChoice.message;
+		const content = typeof message.content === "string" ? message.content : "";
+		if (content.trim().length > 0) {
+			lastText = content.trim();
+		}
+
+		const rawToolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+		const parsedCalls: Array<{
+			readonly id: string;
+			readonly name: string;
+			readonly args: Record<string, unknown>;
+		}> = [];
+
+		for (const item of rawToolCalls) {
+			if (!isRecord(item) || typeof item.id !== "string" || !isRecord(item.function)) {
+				continue;
+			}
+			if (typeof item.function.name !== "string") {
+				continue;
+			}
+			const rawArgs = typeof item.function.arguments === "string" ? item.function.arguments : "{}";
+			parsedCalls.push({
+				id: item.id,
+				name: item.function.name,
+				args: parseJsonArgsObject(rawArgs),
+			});
+		}
+
+		if (parsedCalls.length === 0) {
+			return {
+				reply: lastText,
+				provider: "openai",
+				toolCalls,
+				graph: backend.getAppState(sessionId).graph,
+			};
+		}
+
+		conversation.push({
+			role: "assistant",
+			content: typeof message.content === "string" ? message.content : null,
+			tool_calls: rawToolCalls,
+		});
+
+		for (const call of parsedCalls) {
+			const execution = await executeMcpTool(call.name, call.args, {
+				backend,
+				defaultSessionId: sessionId,
+				isDevRequest: true,
+			});
+			toolCalls.push({
+				name: call.name,
+				args: call.args,
+				result: execution.data,
+				...(execution.isError ? { isError: true } : {}),
+			});
+			conversation.push({
+				role: "tool",
+				tool_call_id: call.id,
+				content: JSON.stringify(execution.data),
+			});
+		}
+	}
+
+	return {
+		reply: lastText || "Completed tool execution.",
+		provider: "openai",
+		toolCalls,
+		graph: backend.getAppState(sessionId).graph,
+	};
+}
+
+function buildClaudeConversationPrompt(
+	systemPrompt: string,
+	messages: readonly DevChatMessage[],
+): string {
+	const transcript = messages
+		.map((msg) => `${msg.role === "user" ? "User" : "Assistant"}: ${msg.content}`)
+		.join("\n\n");
+	return `${systemPrompt}\n\nConversation:\n${transcript}`;
+}
+
+function spawnClaudeCli(
+	claudeBin: string,
+	args: readonly string[],
+	timeoutMs: number,
+): Promise<string> {
+	return new Promise((resolve, reject) => {
+		const child = spawn(claudeBin, [...args], {
+			env: buildRexEnv(),
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+		const stdoutChunks: Buffer[] = [];
+		const stderrChunks: Buffer[] = [];
+		let settled = false;
+
+		const timer = setTimeout(() => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			if (!child.killed) {
+				child.kill("SIGKILL");
+			}
+			reject(new Error(`claude CLI timed out after ${timeoutMs}ms`));
+		}, timeoutMs);
+
+		child.stdout?.on("data", (chunk: Buffer) => {
+			stdoutChunks.push(chunk);
+		});
+		child.stderr?.on("data", (chunk: Buffer) => {
+			stderrChunks.push(chunk);
+		});
+		child.on("error", (err) => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			clearTimeout(timer);
+			reject(new Error(`Failed to run ${claudeBin}: ${err.message}`));
+		});
+		child.on("close", (code) => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			clearTimeout(timer);
+			const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+			const stderr = Buffer.concat(stderrChunks).toString("utf8");
+			if (code !== 0) {
+				const detail = stderr.trim() || stdout.trim() || `exit code ${String(code)}`;
+				reject(new Error(`claude CLI failed: ${detail}`));
+				return;
+			}
+			resolve(stdout);
+		});
+	});
+}
+
+async function runClaudeCliDevChat(
+	options: RunDevChatOptions,
+	systemPrompt: string,
+): Promise<DevChatResponse> {
+	const traceId = `trace-${randomBytes(6).toString("hex")}`;
+	options.traceRegistry.register(traceId);
+	try {
+		const mcpUrl = `${options.serverUrl.replace(/\/+$/, "")}/mcp?session=${encodeURIComponent(options.sessionId)}`;
+		const mcpConfigJson = JSON.stringify({
+			mcpServers: {
+				"rex-graph": {
+					type: "http",
+					url: mcpUrl,
+					headers: {
+						"x-rex-graph-dev": "1",
+						"x-rex-graph-trace-id": traceId,
+					},
+				},
+			},
+		});
+		const conversationPrompt = buildClaudeConversationPrompt(systemPrompt, options.messages);
+		const claudeBin = options.claudeBin ?? "claude";
+		const stdout = await spawnClaudeCli(
+			claudeBin,
+			[
+				"-p",
+				conversationPrompt,
+				"--output-format",
+				"json",
+				"--mcp-config",
+				mcpConfigJson,
+				"--strict-mcp-config",
+				"--permission-mode",
+				"bypassPermissions",
+				"--allowedTools",
+				"mcp__rex-graph__*",
+				"--disallowedTools",
+				"Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch",
+			],
+			CLAUDE_TIMEOUT_MS,
+		);
+
+		let reply = stdout.trim();
+		try {
+			const parsed: unknown = JSON.parse(reply);
+			if (isRecord(parsed) && typeof parsed.result === "string") {
+				reply = parsed.result;
+			}
+		} catch {
+			void 0;
+		}
+
+		const toolCalls = options.traceRegistry.consume(traceId);
+		return {
+			reply,
+			provider: "claude-cli",
+			toolCalls,
+			graph: options.backend.getAppState(options.sessionId).graph,
+		};
+	} finally {
+		options.traceRegistry.remove(traceId);
+	}
+}
+
+export async function runDevChat(options: RunDevChatOptions): Promise<DevChatResponse> {
+	const appState = options.backend.getAppState(options.sessionId);
+	const systemPrompt = buildDevChatSystemPrompt(options.sessionId, appState);
+
+	if (options.devChatProvider) {
+		const recordedToolCalls: DevChatToolTrace[] = [];
+		const result = await options.devChatProvider({
+			sessionId: options.sessionId,
+			systemPrompt,
+			messages: options.messages,
+			appState,
+			serverUrl: options.serverUrl,
+			tools: MCP_TOOLS,
+			callTool: async (name: string, args: Record<string, unknown>) => {
+				const execution = await executeMcpTool(name, args, {
+					backend: options.backend,
+					defaultSessionId: options.sessionId,
+					isDevRequest: true,
+				});
+				recordedToolCalls.push({
+					name,
+					args,
+					result: execution.data,
+					...(execution.isError ? { isError: true } : {}),
+				});
+				return execution;
+			},
+		});
+		return {
+			reply: result.reply,
+			provider: result.provider ?? "custom",
+			toolCalls: result.toolCalls ?? recordedToolCalls,
+			graph: options.backend.getAppState(options.sessionId).graph,
+		};
+	}
+
+	const anthropicKey = (process.env.ANTHROPIC_API_KEY ?? "").trim();
+	if (anthropicKey.length > 0) {
+		return runAnthropicDevChat(
+			anthropicKey,
+			systemPrompt,
+			options.messages,
+			options.sessionId,
+			options.backend,
+		);
+	}
+
+	const openAiKey = (process.env.OPENAI_API_KEY ?? "").trim();
+	if (openAiKey.length > 0) {
+		return runOpenAiDevChat(
+			openAiKey,
+			systemPrompt,
+			options.messages,
+			options.sessionId,
+			options.backend,
+		);
+	}
+
+	return runClaudeCliDevChat(options, systemPrompt);
+}
