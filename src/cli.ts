@@ -69,16 +69,20 @@ export interface CliDeps {
 	readonly stdout?: (line: string) => void;
 	readonly stderr?: (line: string) => void;
 	readonly ensureServer?: (baseUrl: string) => Promise<void>;
+	readonly ensureDevServer?: (devUrl: string) => Promise<void>;
 	readonly openRexGraphTab?: (opts: OpenRexGraphTabOptions) => Promise<OpenRexGraphTabResult>;
 	readonly isTTY?: boolean;
 	readonly runInPlace?: (pageUrl: string) => Promise<number>;
 }
+
+const DEFAULT_DEV_PORT = 5173;
 
 const USAGE_TEXT = [
 	"Usage: rex-graph [command] [options]",
 	"",
 	"Commands:",
 	"  open [--split | --tab] [--session <id>] [--block <id>]   (default when no command is given)",
+	"  dev  [--split | --tab] [--session <id>] [--block <id>]   (open with Vite HMR on port 5173)",
 	"  ls [--session <id>] [--json]",
 	"  add <title> [--agent claude|codex|agy|pi|opencode] [--mode discuss|build] [--after id1,id2] [--prompt <text>] [--prompt-file <path>] [--cwd <dir>] [--worktree] [--draft] [--session <id>] [--json]",
 	"  done [<nodeId>] [--note <text>] [--session <id>]",
@@ -775,6 +779,54 @@ function formatLsLines(graph: GraphState): string[] {
 	});
 }
 
+async function isViteHealthy(devUrl: string): Promise<boolean> {
+	try {
+		const response = await fetch(`${devUrl}/@vite/client`, {
+			signal: AbortSignal.timeout(500),
+		});
+		return response.ok;
+	} catch {
+		return false;
+	}
+}
+
+async function defaultEnsureDevServer(
+	devUrl: string,
+	callerEnv: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+	if (await isViteHealthy(devUrl)) {
+		return;
+	}
+	const parsedUrl = new URL(devUrl);
+	const port = parsedUrl.port || String(DEFAULT_DEV_PORT);
+	const projectRoot = path.resolve(import.meta.dirname, "../..");
+	const viteBin = path.resolve(projectRoot, "node_modules/vite/bin/vite.js");
+	const child = spawn(
+		process.execPath,
+		[viteBin, "--host", "127.0.0.1", "--port", port, "--strictPort"],
+		{
+			cwd: projectRoot,
+			detached: true,
+			stdio: "ignore",
+			env: {
+				...process.env,
+				...callerEnv,
+				PATH: prependExtraPath(callerEnv.PATH ?? process.env.PATH),
+			},
+		},
+	);
+	child.unref();
+
+	const deadline = Date.now() + 6000;
+	while (Date.now() < deadline) {
+		await delay(150);
+		if (await isViteHealthy(devUrl)) {
+			return;
+		}
+	}
+	throw new Error(`Timed out waiting for Vite dev server at ${devUrl}`);
+}
+
 export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 	process.env.PATH = prependExtraPath(process.env.PATH);
 	const env = deps?.env ?? process.env;
@@ -782,10 +834,15 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 	const stdout = deps?.stdout ?? ((line: string) => process.stdout.write(`${line}\n`));
 	const stderr = deps?.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
 	const ensureServer = deps?.ensureServer ?? ((url: string) => defaultEnsureServer(url, env));
+	const ensureDevServer =
+		deps?.ensureDevServer ?? ((url: string) => defaultEnsureDevServer(url, env));
 
 	const rawBaseUrl =
 		env.REX_GRAPH_URL ?? `http://127.0.0.1:${env.REX_GRAPH_PORT ?? String(DEFAULT_PORT)}`;
 	const baseUrl = rawBaseUrl.replace(/\/+$/, "");
+	const rawDevUrl =
+		env.REX_GRAPH_DEV_URL ?? `http://127.0.0.1:${env.REX_GRAPH_DEV_PORT ?? String(DEFAULT_DEV_PORT)}`;
+	const devUrl = rawDevUrl.replace(/\/+$/, "");
 
 	try {
 		const parsed = parseArgs({
@@ -822,10 +879,12 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 		}
 
 		switch (command) {
-			case "open": {
+			case "open":
+			case "dev": {
+				const isDev = command === "dev";
 				if (positionals.length > 1) {
 					throw new Error(
-						"Usage: rex-graph open [--split | --tab] [--session <id>] [--block <id>]",
+						`Usage: rex-graph ${command} [--split | --tab] [--session <id>] [--block <id>]`,
 					);
 				}
 				if (flags.split && flags.tab) {
@@ -833,6 +892,10 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 				}
 				const sessionId = await resolveSessionId(flags.session, env);
 				await ensureServer(baseUrl);
+				if (isDev) {
+					await ensureDevServer(devUrl);
+				}
+				const uiUrl = isDev ? devUrl : baseUrl;
 				const graphPayload = await requestJson(
 					`${baseUrl}/api/graph?session=${encodeURIComponent(sessionId)}`,
 				);
@@ -854,7 +917,7 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 								body: JSON.stringify(registerInput),
 							},
 						);
-						const pageUrl = buildGraphPageUrl(baseUrl, sessionId, pane.windowId, pane.blockId);
+						const pageUrl = buildGraphPageUrl(uiUrl, sessionId, pane.windowId, pane.blockId);
 						const runInPlace =
 							deps?.runInPlace ?? ((url: string) => runTerminalBrowserInPlace(url, env));
 						return await runInPlace(pageUrl);
@@ -865,7 +928,7 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 				const tabResult = deps?.openRexGraphTab
 					? await deps.openRexGraphTab({
 							sessionId,
-							baseUrl,
+							baseUrl: uiUrl,
 							currentGraph: requestedBlockId
 								? {
 										...currentGraph,
@@ -874,7 +937,7 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 								: currentGraph,
 						})
 					: await createDefaultOpenRexGraphTab(
-							{ sessionId, baseUrl, currentGraph },
+							{ sessionId, baseUrl: uiUrl, currentGraph },
 							env,
 							placement,
 							requestedBlockId,
@@ -891,7 +954,7 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 						body: JSON.stringify(registerInput),
 					},
 				);
-				stdout(`Graph ready in pane ${tabResult.graphBlockId} (${baseUrl})`);
+				stdout(`Graph ready in pane ${tabResult.graphBlockId} (${uiUrl})`);
 				return 0;
 			}
 

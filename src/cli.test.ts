@@ -917,4 +917,47 @@ describe("rex-graph CLI", () => {
 		expect(usageCode).toBe(1);
 		expect(usageErr).toEqual(["Usage: rex-graph mcp [--session <id>]"]);
 	});
+
+	it("starts both backend and Vite dev server on rex-graph dev and opens the dev URL", async () => {
+		const { baseUrl, requests } = await startTestServer((req, res) => {
+			if (req.method === "GET" && req.url === "/api/graph?session=s-dev") {
+				sendJson(res, 200, { graph: makeGraph({ sessionId: "s-dev" }) });
+				return;
+			}
+			if (req.method === "POST" && req.url === "/api/register-view?session=s-dev") {
+				sendJson(res, 200, { ok: true });
+				return;
+			}
+			sendJson(res, 404, { error: "Not found" });
+		});
+
+		const started: string[] = [];
+		let openedBaseUrl = "";
+		const out: string[] = [];
+		const code = await runCli(["dev", "--split"], {
+			env: {
+				REX_GRAPH_URL: baseUrl,
+				REX_GRAPH_DEV_URL: "http://127.0.0.1:5179",
+				REX_SESSION: "s-dev",
+			},
+			ensureServer: async (url) => {
+				started.push(`api:${url}`);
+			},
+			ensureDevServer: async (url) => {
+				started.push(`dev:${url}`);
+			},
+			openRexGraphTab: async (opts) => {
+				openedBaseUrl = opts.baseUrl;
+				return { windowId: "w-dev", graphBlockId: "b-dev" };
+			},
+			stdout: (line) => out.push(line),
+			stderr: () => {},
+		});
+
+		expect(code).toBe(0);
+		expect(started).toEqual([`api:${baseUrl}`, "dev:http://127.0.0.1:5179"]);
+		expect(openedBaseUrl).toBe("http://127.0.0.1:5179");
+		expect(out).toEqual(["Graph ready in pane b-dev (http://127.0.0.1:5179)"]);
+		expect(requests.some((item) => item.url === "/api/register-view?session=s-dev")).toBe(true);
+	});
 });

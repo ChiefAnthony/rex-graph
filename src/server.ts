@@ -854,7 +854,7 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 	let closed = false;
 
 	const isDevModeRequest = (req: http.IncomingMessage): boolean =>
-		options?.devMode === true ||
+		options?.devMode !== false ||
 		process.env.REX_GRAPH_DEV === "1" ||
 		getHeaderValue(req, "x-rex-graph-dev") === "1";
 

@@ -1218,7 +1218,7 @@ function GraphWorkspace() {
 			statusFilter,
 			panel,
 			selectedEdgeIds: [...selectedEdgeIds],
-			devMode: import.meta.env.DEV,
+			devMode: true,
 			updatedAt: Date.now(),
 		}),
 		[panel, rootFilter, selectedEdgeIds, statusFilter],
@@ -1471,46 +1471,38 @@ function GraphWorkspace() {
 						};
 					}
 					case "eval_js": {
-						if (import.meta.env.DEV) {
-							const rawCode =
-								typeof command.code === "string"
-									? command.code
-									: typeof command.payload?.code === "string"
-										? command.payload.code
-										: null;
-							if (!rawCode || rawCode.trim().length === 0) {
-								return {
-									requestId: command.requestId,
-									ok: false,
-									error: "eval_js requires a non-empty code string",
-								};
-							}
-							const app = {
-								graph: runtime.graph,
-								derivedViews: Object.fromEntries(runtime.derivedViews),
-								uiState: runtime.uiState,
-								setRootFilter,
-								setStatusFilter,
-								setPanel,
-								autoLayout: runtime.handleAutoLayout,
-								fitView: () => runtime.fitView({ padding: 0.2, maxZoom: 1.05, duration: 180 }),
-								dockNode: runtime.dockNode,
-								requestJson: runtime.requestJson,
-							};
-							const fn = new Function("app", "return (async () => {\n" + rawCode + "\n})();");
-							const rawResult: unknown = await fn(app);
-							return {
-								requestId: command.requestId,
-								ok: true,
-								result: toJsonSafe(rawResult),
-							};
-						} else {
+						const rawCode =
+							typeof command.code === "string"
+								? command.code
+								: typeof command.payload?.code === "string"
+									? command.payload.code
+									: null;
+						if (!rawCode || rawCode.trim().length === 0) {
 							return {
 								requestId: command.requestId,
 								ok: false,
-								error: "eval_js is only available in development",
+								error: "eval_js requires a non-empty code string",
 							};
 						}
+						const app = {
+							graph: runtime.graph,
+							derivedViews: Object.fromEntries(runtime.derivedViews),
+							uiState: runtime.uiState,
+							setRootFilter,
+							setStatusFilter,
+							setPanel,
+							autoLayout: runtime.handleAutoLayout,
+							fitView: () => runtime.fitView({ padding: 0.2, maxZoom: 1.05, duration: 180 }),
+							dockNode: runtime.dockNode,
+							requestJson: runtime.requestJson,
+						};
+						const fn = new Function("app", "return (async () => {\n" + rawCode + "\n})();");
+						const rawResult: unknown = await fn(app);
+						return {
+							requestId: command.requestId,
+							ok: true,
+							result: toJsonSafe(rawResult),
+						};
 					}
 					default: {
 						const _exhaustive: never = command.action;
@@ -2303,14 +2295,12 @@ function GraphWorkspace() {
 				)}
 			</main>
 
-			{import.meta.env.DEV ? (
-				<DevChatPanel
-					sessionId={urlCtx.session}
-					graph={graph}
-					uiState={currentUiState}
-					onGraphUpdate={applyIncomingGraph}
-				/>
-			) : null}
+			<DevChatPanel
+				sessionId={urlCtx.session}
+				graph={graph}
+				uiState={currentUiState}
+				onGraphUpdate={applyIncomingGraph}
+			/>
 		</div>
 	);
 }
