@@ -107,6 +107,79 @@ export interface GraphResponse {
 	readonly graph: GraphState;
 }
 
+export type UiStatusFilter = "all" | "needs_you" | "active" | "waiting" | "done";
+
+export type UiPanelSummary =
+	| { readonly kind: "closed" }
+	| { readonly kind: "inspect"; readonly nodeId: string }
+	| { readonly kind: "compose"; readonly dependsOn: readonly string[] };
+
+export interface UiClientState {
+	readonly rootFilter: string;
+	readonly statusFilter: UiStatusFilter;
+	readonly panel: UiPanelSummary;
+	readonly selectedEdgeIds: readonly string[];
+	readonly devMode: boolean;
+	readonly updatedAt: number;
+}
+
+export const APP_COMMAND_ACTIONS = [
+	"set_root_filter",
+	"set_status_filter",
+	"select_node",
+	"open_composer",
+	"close_panel",
+	"auto_layout",
+	"fit_view",
+	"eval_js",
+] as const;
+export type AppCommandAction = (typeof APP_COMMAND_ACTIONS)[number];
+
+export interface AppCommandRequest {
+	readonly requestId: string;
+	readonly action: AppCommandAction;
+	readonly payload?: Record<string, unknown>;
+	readonly code?: string;
+}
+
+export interface AppCommandResult {
+	readonly requestId: string;
+	readonly ok: boolean;
+	readonly result?: unknown;
+	readonly error?: string;
+}
+
+export interface DevChatMessage {
+	readonly role: "user" | "assistant";
+	readonly content: string;
+}
+
+export interface DevChatToolTrace {
+	readonly name: string;
+	readonly args: Record<string, unknown>;
+	readonly result: unknown;
+	readonly isError?: boolean;
+}
+
+export interface DevChatRequest {
+	readonly messages: readonly DevChatMessage[];
+	readonly uiState?: UiClientState;
+}
+
+export interface DevChatResponse {
+	readonly reply: string;
+	readonly provider: string;
+	readonly toolCalls: readonly DevChatToolTrace[];
+	readonly graph: GraphState;
+}
+
+export function isAppCommandAction(value: unknown): value is AppCommandAction {
+	return (
+		typeof value === "string" &&
+		(APP_COMMAND_ACTIONS as readonly string[]).includes(value)
+	);
+}
+
 export type CardHeaderKind = "HEAD" | "THREAD" | "DRAFT";
 export type PillTone = "muted" | "blue" | "amber" | "green";
 export type EdgeTone = "done" | "needs_you" | "active" | "pending";
