@@ -164,13 +164,22 @@ export interface DevChatToolTrace {
 export interface DevChatRequest {
 	readonly messages: readonly DevChatMessage[];
 	readonly uiState?: UiClientState;
+	readonly model?: string;
+	readonly opencodeSessionId?: string;
 }
 
 export interface DevChatResponse {
 	readonly reply: string;
 	readonly provider: string;
+	readonly model?: string;
+	readonly opencodeSessionId?: string;
 	readonly toolCalls: readonly DevChatToolTrace[];
 	readonly graph: GraphState;
+}
+
+export interface DevModelsResponse {
+	readonly models: readonly string[];
+	readonly defaultModel: string;
 }
 
 export function isAppCommandAction(value: unknown): value is AppCommandAction {

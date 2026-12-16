@@ -1,0 +1,13 @@
+{
+  "mcp": {
+    "servers": {
+      "rex-graph": {
+        "type": "remote",
+        "url": "http://127.0.0.1:7780/mcp",
+        "headers": {
+          "x-rex-graph-dev": "1"
+        }
+      }
+    }
+  }
+}

@@ -11,6 +11,7 @@ import {
 	createMcpTraceRegistry,
 	getMcpServerMetadata,
 	handleMcpJsonRpc,
+	listOpenCodeModels,
 	makeMcpParseErrorResponse,
 	runDevChat,
 } from "./mcp.js";
@@ -58,8 +59,10 @@ export interface GraphServerOptions {
 	readonly port?: number;
 	readonly stateDir?: string;
 	readonly uiDistDir?: string;
+	readonly projectRoot?: string;
 	readonly rex?: RexAdapter;
 	readonly devMode?: boolean;
+	readonly opencodeBin?: string;
 	readonly claudeBin?: string;
 	readonly devChatProvider?: DevChatProvider;
 }
@@ -507,6 +510,24 @@ function parseDevChatRequest(raw: unknown): ParseResult<DevChatRequest> {
 		}
 		messages.push({ role: entry.role, content: entry.content });
 	}
+	let model: string | undefined;
+	if (raw.model !== undefined) {
+		if (typeof raw.model !== "string") {
+			return { kind: "error", message: "model must be a string" };
+		}
+		if (raw.model.trim().length > 0) {
+			model = raw.model.trim();
+		}
+	}
+	let opencodeSessionId: string | undefined;
+	if (raw.opencodeSessionId !== undefined) {
+		if (typeof raw.opencodeSessionId !== "string") {
+			return { kind: "error", message: "opencodeSessionId must be a string" };
+		}
+		if (raw.opencodeSessionId.trim().length > 0) {
+			opencodeSessionId = raw.opencodeSessionId.trim();
+		}
+	}
 	if (raw.uiState !== undefined) {
 		const parsedUiState = parseUiClientState(raw.uiState);
 		if (parsedUiState.kind === "error") {
@@ -517,12 +538,18 @@ function parseDevChatRequest(raw: unknown): ParseResult<DevChatRequest> {
 			value: {
 				messages,
 				uiState: parsedUiState.value,
+				...(model !== undefined ? { model } : {}),
+				...(opencodeSessionId !== undefined ? { opencodeSessionId } : {}),
 			},
 		};
 	}
 	return {
 		kind: "ok",
-		value: { messages },
+		value: {
+			messages,
+			...(model !== undefined ? { model } : {}),
+			...(opencodeSessionId !== undefined ? { opencodeSessionId } : {}),
+		},
 	};
 }
 
@@ -1586,6 +1613,16 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 				return;
 			}
 
+			if (method === "GET" && pathname === "/api/dev/models") {
+				if (!isDevModeRequest(req)) {
+					sendJson(res, 403, { error: "Dev AI chat is only enabled in development mode" });
+					return;
+				}
+				const models = await listOpenCodeModels(options?.opencodeBin);
+				sendJson(res, 200, models);
+				return;
+			}
+
 			if (method === "POST" && pathname === "/api/dev/chat") {
 				if (!isDevModeRequest(req)) {
 					sendJson(res, 403, { error: "Dev AI chat is only enabled in development mode" });
@@ -1609,8 +1646,14 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 					backend: mcpBackend,
 					sessionId,
 					messages: parsed.value.messages,
+					...(parsed.value.model !== undefined ? { model: parsed.value.model } : {}),
+					...(parsed.value.opencodeSessionId !== undefined
+						? { opencodeSessionId: parsed.value.opencodeSessionId }
+						: {}),
+					...(options?.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
 					serverUrl: resolveServerUrl(),
 					traceRegistry,
+					...(options?.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
 					...(options?.claudeBin !== undefined ? { claudeBin: options.claudeBin } : {}),
 					...(options?.devChatProvider !== undefined
 						? { devChatProvider: options.devChatProvider }

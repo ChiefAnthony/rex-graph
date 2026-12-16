@@ -4,6 +4,8 @@ import type { AgentKind } from "./types.js";
 
 const REX_PATH_PREFIXES = [
 	"/Users/anthony/.local/bin",
+	"/Users/anthony/.opencode/bin",
+	"/Users/anthony/.vite-plus/bin",
 	"/opt/homebrew/bin",
 	"/usr/local/bin",
 	"/Users/anthony/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS",

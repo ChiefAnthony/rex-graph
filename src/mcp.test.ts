@@ -241,6 +241,8 @@ describe("rex-graph MCP server, app command bridge, and dev AI chat", () => {
 			stateDir,
 			rex: fakeRex.adapter,
 			...(opts?.devMode !== undefined ? { devMode: opts.devMode } : {}),
+			...(opts?.opencodeBin !== undefined ? { opencodeBin: opts.opencodeBin } : {}),
+			...(opts?.projectRoot !== undefined ? { projectRoot: opts.projectRoot } : {}),
 			...(opts?.claudeBin !== undefined ? { claudeBin: opts.claudeBin } : {}),
 			...(opts?.devChatProvider !== undefined ? { devChatProvider: opts.devChatProvider } : {}),
 		});
@@ -1039,5 +1041,103 @@ describe("rex-graph MCP server, app command bridge, and dev AI chat", () => {
 		expect(payload.graph.nodes[0]?.title).toBe("OpenAI Planned Task");
 		expect(payload.graph.nodes[0]?.note).toBe("Annotated in round 2");
 		expect(receivedRequests).toHaveLength(3);
+	});
+
+	it("lists opencode models and drives opencode run with model selection, session continuity, and tool traces", async () => {
+		setEnvTemp("ANTHROPIC_API_KEY", undefined);
+		setEnvTemp("OPENAI_API_KEY", undefined);
+
+		const projectRoot = makeTempDir("rex-graph-opencode-proj-");
+		const binDir = makeTempDir("rex-graph-opencode-bin-");
+		const argsLogPath = path.join(binDir, "opencode-calls.jsonl");
+		const opencodeStubPath = path.join(binDir, "opencode");
+
+		const stubScript = [
+			`#!${process.execPath}`,
+			'const fs = require("node:fs");',
+			"const args = process.argv.slice(2);",
+			`fs.appendFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify({ args, cwd: process.cwd() }) + "\\n");`,
+			'if (args[0] === "models") {',
+			'  process.stdout.write("claude-agent/sonnet\\ngoogle-ai-plan/gemini-4-neon\\nopenai/gpt-6.3-astra\\n");',
+			"  process.exit(0);",
+			"}",
+			'if (args[0] === "run") {',
+			'  const sessionIdx = args.indexOf("--session");',
+			'  const sid = sessionIdx !== -1 ? args[sessionIdx + 1] : "ses_oc_test_1";',
+			'  process.stdout.write(JSON.stringify({ type: "step_start", sessionID: sid, part: { type: "step-start" } }) + "\\n");',
+			'  process.stdout.write(JSON.stringify({ type: "tool_use", sessionID: sid, part: { type: "tool", tool: "edit", state: { status: "completed", input: { filePath: "src/ui/styles.css" }, output: "Edited styles.css" } } }) + "\\n");',
+			'  process.stdout.write(JSON.stringify({ type: "text", sessionID: sid, part: { type: "text", text: "Updated card padding in styles.css." } }) + "\\n");',
+			'  process.stdout.write(JSON.stringify({ type: "step_finish", sessionID: sid, part: { type: "step-finish", reason: "stop" } }) + "\\n");',
+			"  process.exit(0);",
+			"}",
+			"process.exit(1);",
+		].join("\n");
+		fs.writeFileSync(opencodeStubPath, stubScript, { mode: 0o755 });
+
+		const { baseUrl } = await startTestServer({
+			opencodeBin: opencodeStubPath,
+			projectRoot,
+		});
+
+		const modelsRes = await fetch(`${baseUrl}/api/dev/models`);
+		expect(modelsRes.status).toBe(200);
+		const modelsPayload = await modelsRes.json();
+		expect(modelsPayload).toEqual({
+			models: ["claude-agent/sonnet", "google-ai-plan/gemini-4-neon", "openai/gpt-6.3-astra"],
+			defaultModel: "claude-agent/sonnet",
+		});
+
+		const chatRes1 = await fetch(`${baseUrl}/api/dev/chat?session=oc-sess`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				model: "google-ai-plan/gemini-4-neon",
+				messages: [{ role: "user", content: "Make the cards tighter" }],
+			}),
+		});
+		expect(chatRes1.status).toBe(200);
+		const first: DevChatResponse = await chatRes1.json();
+		expect(first.provider).toBe("opencode");
+		expect(first.model).toBe("google-ai-plan/gemini-4-neon");
+		expect(first.opencodeSessionId).toBe("ses_oc_test_1");
+		expect(first.reply).toBe("Updated card padding in styles.css.");
+		expect(first.toolCalls).toEqual([
+			{
+				name: "edit",
+				args: { filePath: "src/ui/styles.css" },
+				result: "Edited styles.css",
+			},
+		]);
+
+		const chatRes2 = await fetch(`${baseUrl}/api/dev/chat?session=oc-sess`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				model: "openai/gpt-6.3-astra",
+				opencodeSessionId: first.opencodeSessionId,
+				messages: [
+					{ role: "user", content: "Make the cards tighter" },
+					{ role: "assistant", content: first.reply },
+					{ role: "user", content: "Now adjust the border radius" },
+				],
+			}),
+		});
+		expect(chatRes2.status).toBe(200);
+		const second: DevChatResponse = await chatRes2.json();
+		expect(second.opencodeSessionId).toBe("ses_oc_test_1");
+
+		const recorded = fs
+			.readFileSync(argsLogPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		expect(recorded[1]?.cwd).toBe(fs.realpathSync(projectRoot));
+		expect(recorded[1]?.args).toContain("--model");
+		expect(recorded[1]?.args).toContain("google-ai-plan/gemini-4-neon");
+		expect(recorded[1]?.args).toContain("--auto");
+		expect(recorded[1]?.args.at(-1)).toContain(projectRoot);
+		expect(recorded[2]?.args).toContain("--session");
+		expect(recorded[2]?.args).toContain("ses_oc_test_1");
+		expect(recorded[2]?.args).toContain("openai/gpt-6.3-astra");
 	});
 });

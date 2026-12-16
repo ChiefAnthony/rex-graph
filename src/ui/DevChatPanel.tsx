@@ -12,6 +12,7 @@ import type {
 	DevChatRequest,
 	DevChatResponse,
 	DevChatToolTrace,
+	DevModelsResponse,
 	GraphState,
 	UiClientState,
 } from "../types.js";
@@ -37,11 +38,54 @@ type ChatEntry =
 			readonly toolCalls: readonly DevChatToolTrace[];
 	  };
 
+const MODEL_STORAGE_KEY = "rex-graph-dev-model";
+
 const STARTER_PROMPTS: readonly string[] = [
-	"Summarize blocked threads",
-	"Add a 2-step draft plan",
-	"Filter to Needs you and fit view",
+	"Inspect the current card layout and suggest UI tweaks",
+	"Make the thread cards slightly more compact in styles.css",
+	"Add 3 mock draft threads to test edge layout",
 ];
+
+function readStoredModel(): string {
+	try {
+		return window.localStorage.getItem(MODEL_STORAGE_KEY) ?? "";
+	} catch {
+		return "";
+	}
+}
+
+function writeStoredModel(model: string): void {
+	try {
+		if (model) {
+			window.localStorage.setItem(MODEL_STORAGE_KEY, model);
+		}
+	} catch {
+		return;
+	}
+}
+
+function parseDevModelsResponse(value: unknown): DevModelsResponse | null {
+	if (!isRecord(value) || !Array.isArray(value.models) || typeof value.defaultModel !== "string") {
+		return null;
+	}
+	const models = value.models.filter((item): item is string => typeof item === "string");
+	return { models, defaultModel: value.defaultModel };
+}
+
+function groupModelsByProvider(models: readonly string[]): Array<{ provider: string; items: string[] }> {
+	const grouped = new Map<string, string[]>();
+	for (const full of models) {
+		const slash = full.indexOf("/");
+		const provider = slash > 0 ? full.slice(0, slash) : "other";
+		const list = grouped.get(provider);
+		if (list) {
+			list.push(full);
+		} else {
+			grouped.set(provider, [full]);
+		}
+	}
+	return [...grouped.entries()].map(([provider, items]) => ({ provider, items }));
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -83,6 +127,10 @@ function parseDevChatResponse(value: unknown): DevChatResponse | null {
 	return {
 		reply,
 		provider,
+		...(typeof value.model === "string" ? { model: value.model } : {}),
+		...(typeof value.opencodeSessionId === "string"
+			? { opencodeSessionId: value.opencodeSessionId }
+			: {}),
 		toolCalls: parsedToolCalls,
 		graph: parsedGraph,
 	};
@@ -131,13 +179,51 @@ export function DevChatPanel({
 	const [entries, setEntries] = useState<readonly ChatEntry[]>([]);
 	const [input, setInput] = useState("");
 	const [loading, setLoading] = useState(false);
-	const [provider, setProvider] = useState<string | null>(null);
+	const [provider, setProvider] = useState<string | null>("opencode");
+	const [models, setModels] = useState<readonly string[]>([]);
+	const [selectedModel, setSelectedModel] = useState<string>(() => readStoredModel());
+	const [opencodeSessionId, setOpencodeSessionId] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 
 	const entryCounterRef = useRef(0);
 	const entriesRef = useRef<readonly ChatEntry[]>(entries);
 	const mountedRef = useRef(true);
+	const modelsLoadedRef = useRef(false);
 	const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+	useEffect(() => {
+		if (!expanded || modelsLoadedRef.current) {
+			return;
+		}
+		modelsLoadedRef.current = true;
+		void (async () => {
+			try {
+				const res = await fetch("/api/dev/models");
+				if (!res.ok || !mountedRef.current) {
+					return;
+				}
+				const parsed = parseDevModelsResponse(await res.json());
+				if (!parsed || !mountedRef.current) {
+					return;
+				}
+				setModels(parsed.models);
+				setSelectedModel((current) => {
+					if (current && parsed.models.includes(current)) {
+						return current;
+					}
+					const next = parsed.defaultModel || parsed.models[0] || "";
+					if (next) {
+						writeStoredModel(next);
+					}
+					return next;
+				});
+			} catch {
+				modelsLoadedRef.current = false;
+			}
+		})();
+	}, [expanded]);
+
+	const modelGroups = useMemo(() => groupModelsByProvider(models), [models]);
 
 	useEffect(() => {
 		entriesRef.current = entries;
@@ -190,6 +276,8 @@ export function DevChatPanel({
 					...uiState,
 					updatedAt: Date.now(),
 				},
+				...(selectedModel ? { model: selectedModel } : {}),
+				...(opencodeSessionId ? { opencodeSessionId } : {}),
 			};
 
 			try {
@@ -224,6 +312,9 @@ export function DevChatPanel({
 				}
 				onGraphUpdate(parsed.graph);
 				setProvider(parsed.provider);
+				if (parsed.opencodeSessionId) {
+					setOpencodeSessionId(parsed.opencodeSessionId);
+				}
 				entryCounterRef.current += 1;
 				const assistantEntry: ChatEntry = {
 					id: entryCounterRef.current,
@@ -244,7 +335,7 @@ export function DevChatPanel({
 				}
 			}
 		},
-		[loading, onGraphUpdate, sessionId, uiState],
+		[loading, onGraphUpdate, opencodeSessionId, selectedModel, sessionId, uiState],
 	);
 
 	const handleSubmit = (event: FormEvent) => {
@@ -263,7 +354,7 @@ export function DevChatPanel({
 		entriesRef.current = [];
 		setEntries([]);
 		setError(null);
-		setProvider(null);
+		setOpencodeSessionId(null);
 	};
 
 	const drawerOpen = uiState.panel.kind !== "closed";
@@ -313,6 +404,36 @@ export function DevChatPanel({
 						</div>
 					</header>
 
+					<div className="dev-chat-modelbar">
+						<label className="dev-chat-model-label" htmlFor="dev-chat-model-select">
+							Model
+						</label>
+						<select
+							id="dev-chat-model-select"
+							className="dev-chat-model-select"
+							value={selectedModel}
+							disabled={loading || models.length === 0}
+							onChange={(event) => {
+								setSelectedModel(event.target.value);
+								writeStoredModel(event.target.value);
+							}}
+						>
+							{models.length === 0 ? (
+								<option value="">Loading opencode models…</option>
+							) : (
+								modelGroups.map((group) => (
+									<optgroup key={group.provider} label={group.provider}>
+										{group.items.map((item) => (
+											<option key={item} value={item}>
+												{item.slice(group.provider.length + 1) || item}
+											</option>
+										))}
+									</optgroup>
+								))
+							)}
+						</select>
+					</div>
+
 					<div className="dev-chat-context" title={`Context: ${contextSummary}`}>
 						Context: {contextSummary}
 					</div>
@@ -321,7 +442,7 @@ export function DevChatPanel({
 						{entries.length === 0 ? (
 							<div className="dev-chat-empty">
 								<p className="dev-chat-empty-text">
-									Inspect the live graph, mutate threads, or trigger UI controls.
+									Iterate on the rex-graph UI and code directly with opencode + live app state.
 								</p>
 								<div className="dev-chat-starters">
 									{STARTER_PROMPTS.map((prompt) => (
@@ -398,7 +519,7 @@ export function DevChatPanel({
 							disabled={loading}
 							onChange={(event) => setInput(event.target.value)}
 							onKeyDown={handleKeyDown}
-							placeholder="Ask Dev AI… (Enter to send, Shift+Enter newline)"
+							placeholder="Edit UI or ask opencode… (Enter to send)"
 						/>
 						<button
 							type="submit"

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import path from "node:path";
 import { buildRexEnv } from "./rex.js";
 import {
 	AGENT_KINDS,
@@ -12,6 +13,7 @@ import {
 	type DevChatMessage,
 	type DevChatResponse,
 	type DevChatToolTrace,
+	type DevModelsResponse,
 	type DockInput,
 	type GraphState,
 	type NodePosition,
@@ -119,8 +121,12 @@ export interface RunDevChatOptions {
 	readonly backend: McpBackend;
 	readonly sessionId: string;
 	readonly messages: readonly DevChatMessage[];
+	readonly model?: string;
+	readonly opencodeSessionId?: string;
+	readonly projectRoot?: string;
 	readonly serverUrl: string;
 	readonly traceRegistry: McpTraceRegistry;
+	readonly opencodeBin?: string;
 	readonly claudeBin?: string;
 	readonly devChatProvider?: DevChatProvider;
 }
@@ -134,8 +140,18 @@ type JsonRpcId = string | number | null;
 
 const MAX_TOOL_ROUNDS = 6;
 const CLAUDE_TIMEOUT_MS = 90_000;
+const OPENCODE_TIMEOUT_MS = 180_000;
+const MODELS_CACHE_TTL_MS = 60_000;
 const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514";
 const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
+const PREFERRED_OPENCODE_MODELS = [
+	"claude-agent/sonnet",
+	"google-ai-plan/gemini-4-neon",
+	"openai/gpt-6.3-astra",
+	"claude-agent/opus",
+] as const;
+
+let cachedModels: { readonly fetchedAt: number; readonly bin: string; readonly value: DevModelsResponse } | null = null;
 
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
 	{
@@ -819,8 +835,8 @@ export function makeMcpParseErrorResponse(): McpHttpResult {
 	return makeJsonRpcError(null, { code: -32700, message: "Parse error: invalid JSON" }, 400);
 }
 
-export function buildDevChatSystemPrompt(sessionId: string, appState: AppStateSnapshot): string {
-	const stateSummary = {
+function buildStateSummary(sessionId: string, appState: AppStateSnapshot): Record<string, unknown> {
+	return {
 		sessionId,
 		uiState: appState.uiState,
 		dockedNodeId: appState.graph.view.dockedNodeId,
@@ -841,12 +857,23 @@ export function buildDevChatSystemPrompt(sessionId: string, appState: AppStateSn
 			};
 		}),
 	};
+}
+
+export function buildDevChatSystemPrompt(
+	sessionId: string,
+	appState: AppStateSnapshot,
+	projectRoot?: string,
+): string {
+	const root = projectRoot ?? path.resolve(import.meta.dirname, "../..");
+	const stateSummary = buildStateSummary(sessionId, appState);
 
 	return [
-		"You are the Rex Graph development assistant embedded inside the live Rex Graph app.",
-		"Use the provided tools to inspect state, create/update/start/complete/delete/dock thread nodes, or dispatch UI actions via run_app_action.",
-		"Supported run_app_action actions: set_status_filter, set_root_filter, select_node, open_composer, close_panel, auto_layout, fit_view, and eval_js (for inspecting or running JS in the live app context).",
-		"Be concise and report concrete state changes you performed.",
+		`You are the in-app developer assistant for iterating on the rex-graph application itself at ${root}.`,
+		"Your job is to inspect, debug, style, and edit the rex-graph app codebase directly based on the user's requests and the live UI state.",
+		"Key source files: src/ui/App.tsx, src/ui/styles.css, src/ui/layout.ts, src/ui/DevChatPanel.tsx, src/server.ts, src/mcp.ts, src/rex.ts, src/cli.ts, src/types.ts.",
+		"You can edit files in this repo directly and also use the connected rex-graph MCP server tools (get_app_state, run_app_action including eval_js, add_thread, update_thread, dock_thread) to inspect the live browser DOM/CSS/React state or test changes against sessionId.",
+		"After editing src/ui/* files, run `./node_modules/.bin/vite build` if needed so port 7780 serves the updated bundle (Vite HMR on port 5173 reloads automatically). After editing backend files, run `./node_modules/.bin/tsc -p tsconfig.node.json`.",
+		"Be concise and report the exact files edited, commands run, and live checks performed.",
 		"",
 		"Current application state snapshot:",
 		JSON.stringify(stateSummary, null, 2),
@@ -1149,13 +1176,15 @@ function buildClaudeConversationPrompt(
 	return `${systemPrompt}\n\nConversation:\n${transcript}`;
 }
 
-function spawnClaudeCli(
-	claudeBin: string,
+function spawnCliProcess(
+	bin: string,
 	args: readonly string[],
 	timeoutMs: number,
+	cwd?: string,
 ): Promise<string> {
 	return new Promise((resolve, reject) => {
-		const child = spawn(claudeBin, [...args], {
+		const child = spawn(bin, [...args], {
+			cwd,
 			env: buildRexEnv(),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
@@ -1172,7 +1201,7 @@ function spawnClaudeCli(
 			if (!child.killed) {
 				child.kill("SIGKILL");
 			}
-			reject(new Error(`claude CLI timed out after ${timeoutMs}ms`));
+			reject(new Error(`${bin} timed out after ${timeoutMs}ms`));
 		}, timeoutMs);
 
 		child.stdout?.on("data", (chunk: Buffer) => {
@@ -1187,7 +1216,7 @@ function spawnClaudeCli(
 			}
 			settled = true;
 			clearTimeout(timer);
-			reject(new Error(`Failed to run ${claudeBin}: ${err.message}`));
+			reject(new Error(`Failed to run ${bin}: ${err.message}`));
 		});
 		child.on("close", (code) => {
 			if (settled) {
@@ -1199,12 +1228,128 @@ function spawnClaudeCli(
 			const stderr = Buffer.concat(stderrChunks).toString("utf8");
 			if (code !== 0) {
 				const detail = stderr.trim() || stdout.trim() || `exit code ${String(code)}`;
-				reject(new Error(`claude CLI failed: ${detail}`));
+				reject(new Error(`${bin} failed: ${detail}`));
 				return;
 			}
 			resolve(stdout);
 		});
 	});
+}
+
+export async function listOpenCodeModels(opencodeBin = "opencode"): Promise<DevModelsResponse> {
+	const now = Date.now();
+	if (
+		cachedModels &&
+		cachedModels.bin === opencodeBin &&
+		now - cachedModels.fetchedAt < MODELS_CACHE_TTL_MS
+	) {
+		return cachedModels.value;
+	}
+	const stdout = await spawnCliProcess(opencodeBin, ["models"], 15_000);
+	const models = stdout
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0 && line.includes("/") && !line.startsWith("Error:"));
+	const defaultModel =
+		PREFERRED_OPENCODE_MODELS.find((candidate) => models.includes(candidate)) ?? models[0] ?? "";
+	const value: DevModelsResponse = { models, defaultModel };
+	cachedModels = { fetchedAt: now, bin: opencodeBin, value };
+	return value;
+}
+
+function parseOpenCodeJsonLines(stdout: string): {
+	readonly reply: string;
+	readonly sessionId?: string;
+	readonly toolCalls: DevChatToolTrace[];
+} {
+	const textParts: string[] = [];
+	const toolCalls: DevChatToolTrace[] = [];
+	let sessionId: string | undefined;
+
+	for (const rawLine of stdout.split(/\r?\n/)) {
+		const trimmed = rawLine.trim();
+		if (!trimmed.startsWith("{")) {
+			continue;
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (!isRecord(parsed)) {
+			continue;
+		}
+		if (typeof parsed.sessionID === "string" && parsed.sessionID.length > 0) {
+			sessionId = parsed.sessionID;
+		}
+		const part = isRecord(parsed.part) ? parsed.part : null;
+		if (parsed.type === "text" && part && typeof part.text === "string") {
+			textParts.push(part.text);
+			continue;
+		}
+		if (parsed.type === "tool_use" && part) {
+			const name = typeof part.tool === "string" ? part.tool : "tool";
+			const state = isRecord(part.state) ? part.state : null;
+			const args = state && isRecord(state.input) ? state.input : {};
+			const isError = state?.status === "error";
+			const result = isError
+				? (state?.error ?? "Tool error")
+				: (state?.output ?? state?.metadata ?? {});
+			toolCalls.push({
+				name,
+				args,
+				result,
+				...(isError ? { isError: true } : {}),
+			});
+		}
+	}
+
+	const reply = textParts.join("").trim() || stdout.trim();
+	return {
+		reply,
+		...(sessionId ? { sessionId } : {}),
+		toolCalls,
+	};
+}
+
+async function runOpenCodeDevChat(
+	options: RunDevChatOptions,
+	systemPrompt: string,
+	appState: AppStateSnapshot,
+): Promise<DevChatResponse> {
+	const projectRoot = options.projectRoot ?? path.resolve(import.meta.dirname, "../..");
+	const opencodeBin = options.opencodeBin ?? "opencode";
+	const latestMessage = options.messages[options.messages.length - 1]?.content ?? "";
+	const prompt = options.opencodeSessionId
+		? [
+				"Updated live application state snapshot:",
+				JSON.stringify(buildStateSummary(options.sessionId, appState), null, 2),
+				"",
+				"User request:",
+				latestMessage,
+			].join("\n")
+		: buildClaudeConversationPrompt(systemPrompt, options.messages);
+
+	const args = ["run", "--format", "json", "--archived", "--auto"];
+	if (options.model && options.model.trim().length > 0) {
+		args.push("--model", options.model.trim());
+	}
+	if (options.opencodeSessionId && options.opencodeSessionId.trim().length > 0) {
+		args.push("--session", options.opencodeSessionId.trim());
+	}
+	args.push(prompt);
+
+	const stdout = await spawnCliProcess(opencodeBin, args, OPENCODE_TIMEOUT_MS, projectRoot);
+	const parsed = parseOpenCodeJsonLines(stdout);
+	return {
+		reply: parsed.reply,
+		provider: "opencode",
+		...(options.model ? { model: options.model } : {}),
+		...(parsed.sessionId ? { opencodeSessionId: parsed.sessionId } : {}),
+		toolCalls: parsed.toolCalls,
+		graph: options.backend.getAppState(options.sessionId).graph,
+	};
 }
 
 async function runClaudeCliDevChat(
@@ -1229,7 +1374,7 @@ async function runClaudeCliDevChat(
 		});
 		const conversationPrompt = buildClaudeConversationPrompt(systemPrompt, options.messages);
 		const claudeBin = options.claudeBin ?? "claude";
-		const stdout = await spawnClaudeCli(
+		const stdout = await spawnCliProcess(
 			claudeBin,
 			[
 				"-p",
@@ -1273,7 +1418,7 @@ async function runClaudeCliDevChat(
 
 export async function runDevChat(options: RunDevChatOptions): Promise<DevChatResponse> {
 	const appState = options.backend.getAppState(options.sessionId);
-	const systemPrompt = buildDevChatSystemPrompt(options.sessionId, appState);
+	const systemPrompt = buildDevChatSystemPrompt(options.sessionId, appState, options.projectRoot);
 
 	if (options.devChatProvider) {
 		const recordedToolCalls: DevChatToolTrace[] = [];
@@ -1307,8 +1452,12 @@ export async function runDevChat(options: RunDevChatOptions): Promise<DevChatRes
 		};
 	}
 
+	if (options.claudeBin) {
+		return runClaudeCliDevChat(options, systemPrompt);
+	}
+
 	const anthropicKey = (process.env.ANTHROPIC_API_KEY ?? "").trim();
-	if (anthropicKey.length > 0) {
+	if (anthropicKey.length > 0 && !options.model?.includes("/")) {
 		return runAnthropicDevChat(
 			anthropicKey,
 			systemPrompt,
@@ -1319,7 +1468,7 @@ export async function runDevChat(options: RunDevChatOptions): Promise<DevChatRes
 	}
 
 	const openAiKey = (process.env.OPENAI_API_KEY ?? "").trim();
-	if (openAiKey.length > 0) {
+	if (openAiKey.length > 0 && !options.model?.includes("/")) {
 		return runOpenAiDevChat(
 			openAiKey,
 			systemPrompt,
@@ -1329,5 +1478,5 @@ export async function runDevChat(options: RunDevChatOptions): Promise<DevChatRes
 		);
 	}
 
-	return runClaudeCliDevChat(options, systemPrompt);
+	return runOpenCodeDevChat(options, systemPrompt, appState);
 }
