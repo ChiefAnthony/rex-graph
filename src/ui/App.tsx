@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import {
 	useCallback,
 	useEffect,
@@ -35,8 +36,11 @@ import {
 	deriveEdgeTone,
 	deriveGraphViews,
 	isAgentKind,
+	isAppCommandAction,
 	isThreadMode,
 	type AgentKind,
+	type AppCommandRequest,
+	type AppCommandResult,
 	type CreateNodeInput,
 	type DerivedNodeView,
 	type DockInput,
@@ -47,8 +51,12 @@ import {
 	type RegisterViewInput,
 	type ThreadMode,
 	type ThreadNode,
+	type UiClientState,
+	type UiPanelSummary,
+	type UiStatusFilter,
 	type UpdateNodeInput,
 } from "../types.js";
+import { DevChatPanel } from "./DevChatPanel.js";
 import {
 	computeDagrePositions,
 	computeFilterCounts,
@@ -82,15 +90,148 @@ type DependencyEdgeData = {
 
 type DependencyFlowEdge = Edge<DependencyEdgeData, "dependency">;
 
-type PanelState =
-	| { readonly kind: "closed" }
-	| { readonly kind: "inspect"; readonly nodeId: string }
-	| { readonly kind: "compose"; readonly dependsOn: readonly string[] };
-
 interface ToastState {
 	readonly id: number;
 	readonly message: string;
 	readonly tone: "error" | "info";
+}
+
+interface AppCommandRuntime {
+	readonly graph: GraphState;
+	readonly derivedViews: ReadonlyMap<string, DerivedNodeView>;
+	readonly uiState: UiClientState;
+	readonly handleAutoLayout: () => Promise<void>;
+	readonly fitView: (options?: {
+		padding?: number;
+		maxZoom?: number;
+		duration?: number;
+	}) => Promise<boolean>;
+	readonly dockNode: (nodeId: string | null, focus: boolean) => Promise<void>;
+	readonly requestJson: (
+		path: string,
+		init: RequestInit,
+		fallbackError: string,
+	) => Promise<{ ok: boolean; raw: unknown }>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isUiStatusFilter(value: unknown): value is UiStatusFilter {
+	return (
+		value === "all" ||
+		value === "needs_you" ||
+		value === "active" ||
+		value === "waiting" ||
+		value === "done"
+	);
+}
+
+function parseAppCommandRequest(value: unknown): AppCommandRequest | null {
+	if (!isRecord(value)) {
+		return null;
+	}
+	const { requestId, action, payload, code } = value;
+	if (typeof requestId !== "string" || requestId.trim().length === 0 || !isAppCommandAction(action)) {
+		return null;
+	}
+	const parsedPayload = isRecord(payload) ? payload : undefined;
+	const parsedCode = typeof code === "string" ? code : undefined;
+	return {
+		requestId,
+		action,
+		...(parsedPayload !== undefined ? { payload: parsedPayload } : {}),
+		...(parsedCode !== undefined ? { code: parsedCode } : {}),
+	};
+}
+
+function toJsonSafe(
+	value: unknown,
+	ancestors: Set<object> = new Set(),
+	depth = 0,
+): unknown {
+	if (value === null || typeof value === "string" || typeof value === "boolean") {
+		return value;
+	}
+	if (typeof value === "number") {
+		return Number.isFinite(value) ? value : String(value);
+	}
+	if (typeof value === "undefined") {
+		return undefined;
+	}
+	if (typeof value === "bigint" || typeof value === "symbol") {
+		return value.toString();
+	}
+	if (typeof value === "function") {
+		return value.name ? `[Function: ${value.name}]` : "[Function]";
+	}
+	if (typeof value !== "object") {
+		return String(value);
+	}
+	if (ancestors.has(value)) {
+		return "[Circular]";
+	}
+	if (depth >= 8) {
+		return "[MaxDepth]";
+	}
+	if (value instanceof Date) {
+		return value.toISOString();
+	}
+	if (value instanceof Error) {
+		return {
+			name: value.name,
+			message: value.message,
+			...(value.stack ? { stack: value.stack } : {}),
+		};
+	}
+	ancestors.add(value);
+	try {
+		if (Array.isArray(value)) {
+			return value.map((item) => {
+				const safeItem = toJsonSafe(item, ancestors, depth + 1);
+				return safeItem === undefined ? null : safeItem;
+			});
+		}
+		if (value instanceof Set) {
+			const items: unknown[] = [];
+			for (const item of value) {
+				const safeItem = toJsonSafe(item, ancestors, depth + 1);
+				items.push(safeItem === undefined ? null : safeItem);
+			}
+			return items;
+		}
+		if (value instanceof Map) {
+			const mapped: Record<string, unknown> = {};
+			for (const [key, entryValue] of value.entries()) {
+				const safeEntry = toJsonSafe(entryValue, ancestors, depth + 1);
+				if (safeEntry !== undefined) {
+					mapped[String(key)] = safeEntry;
+				}
+			}
+			return mapped;
+		}
+		const output: Record<string, unknown> = {};
+		let entries: [string, unknown][];
+		try {
+			entries = Object.entries(value);
+		} catch {
+			return String(value);
+		}
+		for (const [key, entryValue] of entries) {
+			try {
+				const safeEntry = toJsonSafe(entryValue, ancestors, depth + 1);
+				if (safeEntry !== undefined) {
+					output[key] = safeEntry;
+				}
+			} catch {
+				output[key] = "[Unreadable]";
+			}
+		}
+		return output;
+	} finally {
+		ancestors.delete(value);
+	}
 }
 
 interface FilterPillConfig {
@@ -1059,7 +1200,7 @@ function GraphWorkspace() {
 	});
 	const [rootFilter, setRootFilter] = useState<string>("all");
 	const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-	const [panel, setPanel] = useState<PanelState>({ kind: "closed" });
+	const [panel, setPanel] = useState<UiPanelSummary>({ kind: "closed" });
 	const [selectedEdgeIds, setSelectedEdgeIds] = useState<ReadonlySet<string>>(new Set());
 	const [positionOverrides, setPositionOverrides] = useState<ReadonlyMap<string, NodePosition>>(
 		new Map(),
@@ -1069,6 +1210,19 @@ function GraphWorkspace() {
 
 	const lastFittedCountRef = useRef(0);
 	const toastCounterRef = useRef(0);
+	const commandRuntimeRef = useRef<AppCommandRuntime | null>(null);
+
+	const currentUiState = useMemo<UiClientState>(
+		() => ({
+			rootFilter,
+			statusFilter,
+			panel,
+			selectedEdgeIds: [...selectedEdgeIds],
+			devMode: import.meta.env.DEV,
+			updatedAt: Date.now(),
+		}),
+		[panel, rootFilter, selectedEdgeIds, statusFilter],
+	);
 
 	const showToast = useCallback((message: string, tone: "error" | "info" = "error") => {
 		toastCounterRef.current += 1;
@@ -1164,6 +1318,17 @@ function GraphWorkspace() {
 	}, [apiQuery, urlCtx.graphBlockId, urlCtx.windowId]);
 
 	useEffect(() => {
+		const timer = window.setTimeout(() => {
+			void fetch(`/api/ui-state?${apiQuery}`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(currentUiState),
+			}).catch(() => undefined);
+		}, 120);
+		return () => window.clearTimeout(timer);
+	}, [apiQuery, currentUiState]);
+
+	useEffect(() => {
 		let cancelled = false;
 
 		const loadInitial = async () => {
@@ -1184,6 +1349,187 @@ function GraphWorkspace() {
 
 		void loadInitial();
 
+		const postAppCommandResult = async (result: AppCommandResult) => {
+			try {
+				await fetch(`/api/app-command-result?${apiQuery}`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(result),
+				});
+			} catch {
+				return;
+			}
+		};
+
+		const executeAppCommand = async (command: AppCommandRequest): Promise<AppCommandResult> => {
+			const runtime = commandRuntimeRef.current;
+			if (!runtime) {
+				return {
+					requestId: command.requestId,
+					ok: false,
+					error: "UI runtime not ready",
+				};
+			}
+			try {
+				switch (command.action) {
+					case "set_root_filter": {
+						const rootId = command.payload?.rootId;
+						if (typeof rootId !== "string" || rootId.trim().length === 0) {
+							return {
+								requestId: command.requestId,
+								ok: false,
+								error: "set_root_filter requires payload.rootId (string)",
+							};
+						}
+						setRootFilter(rootId);
+						window.requestAnimationFrame(() => {
+							void runtime.fitView({ padding: 0.18, duration: 220 });
+						});
+						return {
+							requestId: command.requestId,
+							ok: true,
+							result: { rootFilter: rootId },
+						};
+					}
+					case "set_status_filter": {
+						const nextFilter = command.payload?.statusFilter;
+						if (!isUiStatusFilter(nextFilter)) {
+							return {
+								requestId: command.requestId,
+								ok: false,
+								error: "set_status_filter requires payload.statusFilter (all | needs_you | active | waiting | done)",
+							};
+						}
+						setStatusFilter(nextFilter);
+						return {
+							requestId: command.requestId,
+							ok: true,
+							result: { statusFilter: nextFilter },
+						};
+					}
+					case "select_node": {
+						const nodeId = command.payload?.nodeId;
+						if (typeof nodeId !== "string" || nodeId.trim().length === 0) {
+							return {
+								requestId: command.requestId,
+								ok: false,
+								error: "select_node requires payload.nodeId (string)",
+							};
+						}
+						setPanel({ kind: "inspect", nodeId });
+						return {
+							requestId: command.requestId,
+							ok: true,
+							result: { nodeId },
+						};
+					}
+					case "open_composer": {
+						const rawDependsOn = command.payload?.dependsOn;
+						let dependsOn: readonly string[] = [];
+						if (rawDependsOn !== undefined) {
+							if (
+								!Array.isArray(rawDependsOn) ||
+								!rawDependsOn.every((item): item is string => typeof item === "string")
+							) {
+								return {
+									requestId: command.requestId,
+									ok: false,
+									error: "open_composer payload.dependsOn must be an array of strings",
+								};
+							}
+							dependsOn = rawDependsOn;
+						}
+						setPanel({ kind: "compose", dependsOn });
+						return {
+							requestId: command.requestId,
+							ok: true,
+							result: { dependsOn },
+						};
+					}
+					case "close_panel": {
+						setPanel({ kind: "closed" });
+						return {
+							requestId: command.requestId,
+							ok: true,
+							result: { closed: true },
+						};
+					}
+					case "auto_layout": {
+						await runtime.handleAutoLayout();
+						return {
+							requestId: command.requestId,
+							ok: true,
+							result: { laidOut: runtime.graph.nodes.length },
+						};
+					}
+					case "fit_view": {
+						await runtime.fitView({ padding: 0.2, maxZoom: 1.05, duration: 180 });
+						return {
+							requestId: command.requestId,
+							ok: true,
+							result: { fitted: true },
+						};
+					}
+					case "eval_js": {
+						if (import.meta.env.DEV) {
+							const rawCode =
+								typeof command.code === "string"
+									? command.code
+									: typeof command.payload?.code === "string"
+										? command.payload.code
+										: null;
+							if (!rawCode || rawCode.trim().length === 0) {
+								return {
+									requestId: command.requestId,
+									ok: false,
+									error: "eval_js requires a non-empty code string",
+								};
+							}
+							const app = {
+								graph: runtime.graph,
+								derivedViews: Object.fromEntries(runtime.derivedViews),
+								uiState: runtime.uiState,
+								setRootFilter,
+								setStatusFilter,
+								setPanel,
+								autoLayout: runtime.handleAutoLayout,
+								fitView: () => runtime.fitView({ padding: 0.2, maxZoom: 1.05, duration: 180 }),
+								dockNode: runtime.dockNode,
+								requestJson: runtime.requestJson,
+							};
+							const fn = new Function("app", "return (async () => {\n" + rawCode + "\n})();");
+							const rawResult: unknown = await fn(app);
+							return {
+								requestId: command.requestId,
+								ok: true,
+								result: toJsonSafe(rawResult),
+							};
+						} else {
+							return {
+								requestId: command.requestId,
+								ok: false,
+								error: "eval_js is only available in development",
+							};
+						}
+					}
+					default: {
+						const _exhaustive: never = command.action;
+						return {
+							requestId: command.requestId,
+							ok: false,
+							error: `Unsupported action: ${String(_exhaustive)}`,
+						};
+					}
+				}
+			} catch (err) {
+				return {
+					requestId: command.requestId,
+					ok: false,
+					error: err instanceof Error ? err.message : String(err),
+				};
+			}
+		};
+
 		const source = new EventSource(`/api/events?${apiQuery}`);
 		const handleEvent = (event: MessageEvent) => {
 			if (cancelled || typeof event.data !== "string") {
@@ -1199,9 +1545,42 @@ function GraphWorkspace() {
 			}
 		};
 
+		const handleAppCommand = (event: MessageEvent) => {
+			if (cancelled || typeof event.data !== "string") {
+				return;
+			}
+			let parsedJson: unknown;
+			try {
+				parsedJson = JSON.parse(event.data);
+			} catch {
+				return;
+			}
+			const command = parseAppCommandRequest(parsedJson);
+			if (!command) {
+				if (
+					isRecord(parsedJson) &&
+					typeof parsedJson.requestId === "string" &&
+					parsedJson.requestId.trim().length > 0
+				) {
+					void postAppCommandResult({
+						requestId: parsedJson.requestId,
+						ok: false,
+						error: "Invalid app_command payload",
+					});
+				}
+				return;
+			}
+			void executeAppCommand(command).then((result) => {
+				if (!cancelled) {
+					void postAppCommandResult(result);
+				}
+			});
+		};
+
 		source.onmessage = handleEvent;
 		source.addEventListener("graph", handleEvent);
 		source.addEventListener("state", handleEvent);
+		source.addEventListener("app_command", handleAppCommand);
 
 		return () => {
 			cancelled = true;
@@ -1551,6 +1930,18 @@ function GraphWorkspace() {
 			}),
 		);
 	}, [fitView, graph.nodes, requestJson]);
+
+	useEffect(() => {
+		commandRuntimeRef.current = {
+			graph,
+			derivedViews,
+			uiState: currentUiState,
+			handleAutoLayout,
+			fitView,
+			dockNode,
+			requestJson,
+		};
+	}, [currentUiState, derivedViews, dockNode, fitView, graph, handleAutoLayout, requestJson]);
 
 	const handleCreateNode = useCallback(
 		async (input: CreateNodeInput, startImmediately: boolean) => {
@@ -1911,6 +2302,15 @@ function GraphWorkspace() {
 					</div>
 				)}
 			</main>
+
+			{import.meta.env.DEV ? (
+				<DevChatPanel
+					sessionId={urlCtx.session}
+					graph={graph}
+					uiState={currentUiState}
+					onGraphUpdate={applyIncomingGraph}
+				/>
+			) : null}
 		</div>
 	);
 }
