@@ -9,42 +9,204 @@ import {
 	type DragEvent,
 	type FormEvent,
 	type KeyboardEvent,
+	type PointerEvent as ReactPointerEvent,
 } from "react";
 import type {
+	DevChatActivityPhase,
+	DevChatAttachment,
+	DevChatEntry,
 	DevChatImage,
 	DevChatMessage,
 	DevChatRequest,
-	DevChatResponse,
+	DevChatRunState,
+	DevChatState,
 	DevChatToolTrace,
 	DevModelsResponse,
 	GraphState,
 	UiClientState,
 } from "../types.js";
-import { parseApiError, parseGraphState } from "./layout.js";
+import { parseApiError } from "./layout.js";
 
 export interface DevChatPanelProps {
 	readonly sessionId: string;
 	readonly graph: GraphState;
 	readonly uiState: UiClientState;
-	readonly onGraphUpdate: (graph: GraphState) => void;
+	readonly devChatState: DevChatState;
+	readonly onDevChatStateChange: (state: DevChatState) => void;
 }
 
-type ChatEntry =
-	| {
-			readonly id: number;
-			readonly role: "user";
-			readonly content: string;
-			readonly images: readonly DevChatImage[];
-	  }
-	| {
-			readonly id: number;
-			readonly role: "assistant";
-			readonly content: string;
-			readonly toolCalls: readonly DevChatToolTrace[];
-	  };
+export const INITIAL_DEV_CHAT_STATE: DevChatState = {
+	entries: [],
+	opencodeSessionId: null,
+	model: null,
+	provider: "opencode",
+	error: null,
+	run: {
+		running: false,
+		phase: "starting",
+		label: "",
+		startedAt: null,
+		streamingText: "",
+		streamingTools: [],
+	},
+};
 
 const MODEL_STORAGE_KEY = "rex-graph-dev-model";
+const OPEN_STORAGE_KEY = "rex-graph-dev-open";
+const POSITION_STORAGE_KEY = "rex-graph-dev-chat-position";
 const MAX_PENDING_IMAGES = 6;
+const VIEWPORT_MARGIN = 4;
+
+interface AnchorPosition {
+	readonly x: number;
+	readonly y: number;
+}
+
+function clampAnchorPosition(x: number, y: number, width: number, height: number): AnchorPosition {
+	const maxX = Math.max(VIEWPORT_MARGIN, window.innerWidth - width - VIEWPORT_MARGIN);
+	const maxY = Math.max(VIEWPORT_MARGIN, window.innerHeight - height - VIEWPORT_MARGIN);
+	return {
+		x: Math.min(Math.max(VIEWPORT_MARGIN, x), maxX),
+		y: Math.min(Math.max(VIEWPORT_MARGIN, y), maxY),
+	};
+}
+
+const STARTER_PROMPTS: readonly string[] = [
+	"Inspect the current card layout and suggest UI tweaks",
+	"Make the thread cards slightly more compact in styles.css",
+	"Add 3 mock draft threads to test edge layout",
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isActivityPhase(value: unknown): value is DevChatActivityPhase {
+	return (
+		value === "starting" ||
+		value === "thinking" ||
+		value === "working" ||
+		value === "tool" ||
+		value === "generating"
+	);
+}
+
+function parseToolTrace(value: unknown): DevChatToolTrace | null {
+	if (!isRecord(value) || typeof value.name !== "string") {
+		return null;
+	}
+	const args = isRecord(value.args) ? value.args : {};
+	const isError = typeof value.isError === "boolean" ? value.isError : undefined;
+	return {
+		name: value.name,
+		args,
+		result: value.result,
+		...(isError !== undefined ? { isError } : {}),
+	};
+}
+
+function parseAttachment(value: unknown): DevChatAttachment | null {
+	if (
+		!isRecord(value) ||
+		typeof value.name !== "string" ||
+		typeof value.mimeType !== "string" ||
+		typeof value.url !== "string"
+	) {
+		return null;
+	}
+	return { name: value.name, mimeType: value.mimeType, url: value.url };
+}
+
+function parseDevChatEntry(value: unknown): DevChatEntry | null {
+	if (
+		!isRecord(value) ||
+		typeof value.id !== "number" ||
+		typeof value.content !== "string" ||
+		typeof value.createdAt !== "number"
+	) {
+		return null;
+	}
+	if (value.role === "user") {
+		const images: DevChatAttachment[] = [];
+		if (Array.isArray(value.images)) {
+			for (const item of value.images) {
+				const parsed = parseAttachment(item);
+				if (parsed) {
+					images.push(parsed);
+				}
+			}
+		}
+		return {
+			id: value.id,
+			role: "user",
+			content: value.content,
+			images,
+			createdAt: value.createdAt,
+		};
+	}
+	if (value.role === "assistant") {
+		const toolCalls: DevChatToolTrace[] = [];
+		if (Array.isArray(value.toolCalls)) {
+			for (const item of value.toolCalls) {
+				const parsed = parseToolTrace(item);
+				if (parsed) {
+					toolCalls.push(parsed);
+				}
+			}
+		}
+		return {
+			id: value.id,
+			role: "assistant",
+			content: value.content,
+			toolCalls,
+			createdAt: value.createdAt,
+		};
+	}
+	return null;
+}
+
+export function parseDevChatState(value: unknown): DevChatState | null {
+	if (!isRecord(value) || !Array.isArray(value.entries) || !isRecord(value.run)) {
+		return null;
+	}
+	const entries: DevChatEntry[] = [];
+	for (const item of value.entries) {
+		const parsed = parseDevChatEntry(item);
+		if (parsed) {
+			entries.push(parsed);
+		}
+	}
+	const rawRun = value.run;
+	const streamingTools: DevChatToolTrace[] = [];
+	if (Array.isArray(rawRun.streamingTools)) {
+		for (const item of rawRun.streamingTools) {
+			const parsed = parseToolTrace(item);
+			if (parsed) {
+				streamingTools.push(parsed);
+			}
+		}
+	}
+	const run: DevChatRunState = {
+		running: rawRun.running === true,
+		phase: isActivityPhase(rawRun.phase) ? rawRun.phase : "starting",
+		label: typeof rawRun.label === "string" ? rawRun.label : "",
+		startedAt: typeof rawRun.startedAt === "number" ? rawRun.startedAt : null,
+		streamingText: typeof rawRun.streamingText === "string" ? rawRun.streamingText : "",
+		streamingTools,
+	};
+	return {
+		entries,
+		opencodeSessionId:
+			typeof value.opencodeSessionId === "string" && value.opencodeSessionId.length > 0
+				? value.opencodeSessionId
+				: null,
+		model: typeof value.model === "string" && value.model.length > 0 ? value.model : null,
+		provider:
+			typeof value.provider === "string" && value.provider.length > 0 ? value.provider : null,
+		error: typeof value.error === "string" && value.error.length > 0 ? value.error : null,
+		run,
+	};
+}
 
 function readFileAsImage(file: File): Promise<DevChatImage | null> {
 	if (!file.type.startsWith("image/")) {
@@ -68,12 +230,6 @@ function readFileAsImage(file: File): Promise<DevChatImage | null> {
 	});
 }
 
-const STARTER_PROMPTS: readonly string[] = [
-	"Inspect the current card layout and suggest UI tweaks",
-	"Make the thread cards slightly more compact in styles.css",
-	"Add 3 mock draft threads to test edge layout",
-];
-
 function readStoredModel(): string {
 	try {
 		return window.localStorage.getItem(MODEL_STORAGE_KEY) ?? "";
@@ -87,6 +243,52 @@ function writeStoredModel(model: string): void {
 		if (model) {
 			window.localStorage.setItem(MODEL_STORAGE_KEY, model);
 		}
+	} catch {
+		return;
+	}
+}
+
+function readStoredOpen(): boolean {
+	try {
+		return window.localStorage.getItem(OPEN_STORAGE_KEY) === "1";
+	} catch {
+		return false;
+	}
+}
+
+function writeStoredOpen(open: boolean): void {
+	try {
+		window.localStorage.setItem(OPEN_STORAGE_KEY, open ? "1" : "0");
+	} catch {
+		return;
+	}
+}
+
+function readStoredPosition(): AnchorPosition | null {
+	try {
+		const raw = window.localStorage.getItem(POSITION_STORAGE_KEY);
+		if (!raw) {
+			return null;
+		}
+		const parsed: unknown = JSON.parse(raw);
+		if (
+			!isRecord(parsed) ||
+			typeof parsed.x !== "number" ||
+			!Number.isFinite(parsed.x) ||
+			typeof parsed.y !== "number" ||
+			!Number.isFinite(parsed.y)
+		) {
+			return null;
+		}
+		return { x: parsed.x, y: parsed.y };
+	} catch {
+		return null;
+	}
+}
+
+function writeStoredPosition(position: AnchorPosition): void {
+	try {
+		window.localStorage.setItem(POSITION_STORAGE_KEY, JSON.stringify(position));
 	} catch {
 		return;
 	}
@@ -115,64 +317,10 @@ function groupModelsByProvider(models: readonly string[]): Array<{ provider: str
 	return [...grouped.entries()].map(([provider, items]) => ({ provider, items }));
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseToolTrace(value: unknown): DevChatToolTrace | null {
-	if (!isRecord(value) || typeof value.name !== "string") {
-		return null;
-	}
-	const args = isRecord(value.args) ? value.args : {};
-	const isError = typeof value.isError === "boolean" ? value.isError : undefined;
-	return {
-		name: value.name,
-		args,
-		result: value.result,
-		...(isError !== undefined ? { isError } : {}),
-	};
-}
-
-function parseDevChatResponse(value: unknown): DevChatResponse | null {
-	if (!isRecord(value)) {
-		return null;
-	}
-	const { reply, provider, toolCalls, graph } = value;
-	if (typeof reply !== "string" || typeof provider !== "string" || !Array.isArray(toolCalls)) {
-		return null;
-	}
-	const parsedGraph = parseGraphState(graph);
-	if (!parsedGraph) {
-		return null;
-	}
-	const parsedToolCalls: DevChatToolTrace[] = [];
-	for (const item of toolCalls) {
-		const parsed = parseToolTrace(item);
-		if (parsed) {
-			parsedToolCalls.push(parsed);
-		}
-	}
-	return {
-		reply,
-		provider,
-		...(typeof value.model === "string" ? { model: value.model } : {}),
-		...(typeof value.opencodeSessionId === "string"
-			? { opencodeSessionId: value.opencodeSessionId }
-			: {}),
-		toolCalls: parsedToolCalls,
-		graph: parsedGraph,
-	};
-}
-
-function formatJsonBlock(value: unknown): string {
-	if (value === undefined) {
-		return "undefined";
-	}
-	try {
-		return JSON.stringify(value, null, 2);
-	} catch {
-		return String(value);
-	}
+function summarizeToolCalls(toolCalls: readonly DevChatToolTrace[]): string {
+	const countLabel = `${toolCalls.length} ${toolCalls.length === 1 ? "tool" : "tools"}`;
+	const names = toolCalls.map((trace) => `${trace.name}${trace.isError ? " (error)" : ""}`);
+	return `${countLabel} · ${names.join(", ")}`;
 }
 
 function truncateLabel(value: string, maxLength: number): string {
@@ -201,27 +349,186 @@ export function DevChatPanel({
 	sessionId,
 	graph,
 	uiState,
-	onGraphUpdate,
+	devChatState,
+	onDevChatStateChange,
 }: DevChatPanelProps) {
-	const [expanded, setExpanded] = useState(false);
-	const [entries, setEntries] = useState<readonly ChatEntry[]>([]);
+	const [expanded, setExpanded] = useState<boolean>(() => readStoredOpen());
 	const [input, setInput] = useState("");
-	const [loading, setLoading] = useState(false);
-	const [provider, setProvider] = useState<string | null>("opencode");
+	const [submitting, setSubmitting] = useState(false);
+	const [localError, setLocalError] = useState<string | null>(null);
 	const [models, setModels] = useState<readonly string[]>([]);
-	const [selectedModel, setSelectedModel] = useState<string>(() => readStoredModel());
-	const [opencodeSessionId, setOpencodeSessionId] = useState<string | null>(null);
+	const [selectedModel, setSelectedModel] = useState<string>(
+		() => devChatState.model ?? readStoredModel(),
+	);
 	const [pendingImages, setPendingImages] = useState<readonly DevChatImage[]>([]);
 	const [dragging, setDragging] = useState(false);
-	const [error, setError] = useState<string | null>(null);
+	const [elapsedSec, setElapsedSec] = useState<number>(0);
+	const [anchorPosition, setAnchorPosition] = useState<AnchorPosition | null>(() =>
+		readStoredPosition(),
+	);
+	const [pillDragging, setPillDragging] = useState(false);
 
-	const entryCounterRef = useRef(0);
-	const entriesRef = useRef<readonly ChatEntry[]>(entries);
 	const pendingImagesRef = useRef<readonly DevChatImage[]>(pendingImages);
 	const fileInputRef = useRef<HTMLInputElement | null>(null);
 	const mountedRef = useRef(true);
 	const modelsLoadedRef = useRef(false);
 	const messagesEndRef = useRef<HTMLDivElement | null>(null);
+	const anchorRef = useRef<HTMLDivElement | null>(null);
+	const latestAnchorPositionRef = useRef<AnchorPosition | null>(anchorPosition);
+	const pillDragRef = useRef<{
+		pointerId: number;
+		startX: number;
+		startY: number;
+		offsetX: number;
+		offsetY: number;
+		moved: boolean;
+	} | null>(null);
+	const suppressPillClickRef = useRef(false);
+
+	const { entries, provider, opencodeSessionId, run } = devChatState;
+	const loading = run.running || submitting;
+	const activityPhase: DevChatActivityPhase = run.running ? run.phase : "starting";
+	const activityLabel = run.running && run.label ? run.label : "Starting opencode…";
+	const error = localError ?? devChatState.error;
+	const drawerOpen = uiState.panel.kind !== "closed";
+
+	const updateExpanded = useCallback((next: boolean) => {
+		setExpanded(next);
+		writeStoredOpen(next);
+	}, []);
+
+	const updateAnchorPosition = useCallback((next: AnchorPosition | null) => {
+		latestAnchorPositionRef.current = next;
+		setAnchorPosition(next);
+	}, []);
+
+	const keepAnchorInViewport = useCallback(() => {
+		const current = latestAnchorPositionRef.current;
+		const element = anchorRef.current;
+		if (!current || !element) {
+			return;
+		}
+		const next = clampAnchorPosition(
+			current.x,
+			current.y,
+			element.offsetWidth,
+			element.offsetHeight,
+		);
+		if (next.x !== current.x || next.y !== current.y) {
+			updateAnchorPosition(next);
+			writeStoredPosition(next);
+		}
+	}, [updateAnchorPosition]);
+
+	useEffect(() => {
+		const timer = window.requestAnimationFrame(keepAnchorInViewport);
+		window.addEventListener("resize", keepAnchorInViewport);
+		return () => {
+			window.cancelAnimationFrame(timer);
+			window.removeEventListener("resize", keepAnchorInViewport);
+		};
+	}, [drawerOpen, expanded, keepAnchorInViewport]);
+
+	const handlePillPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
+		if (event.pointerType === "mouse" && event.button !== 0) {
+			return;
+		}
+		const element = anchorRef.current;
+		if (!element) {
+			return;
+		}
+		const rect = element.getBoundingClientRect();
+		pillDragRef.current = {
+			pointerId: event.pointerId,
+			startX: event.clientX,
+			startY: event.clientY,
+			offsetX: event.clientX - rect.left,
+			offsetY: event.clientY - rect.top,
+			moved: false,
+		};
+		suppressPillClickRef.current = false;
+		try {
+			event.currentTarget.setPointerCapture(event.pointerId);
+		} catch {
+			// Pointer capture is best-effort for synthetic or cancelled pointers.
+		}
+	};
+
+	const handlePillPointerMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
+		const drag = pillDragRef.current;
+		if (!drag || drag.pointerId !== event.pointerId) {
+			return;
+		}
+		const dx = event.clientX - drag.startX;
+		const dy = event.clientY - drag.startY;
+		if (!drag.moved && Math.hypot(dx, dy) < 4) {
+			return;
+		}
+		if (!drag.moved) {
+			drag.moved = true;
+			setPillDragging(true);
+		}
+		const element = anchorRef.current;
+		const next = clampAnchorPosition(
+			event.clientX - drag.offsetX,
+			event.clientY - drag.offsetY,
+			element?.offsetWidth ?? 0,
+			element?.offsetHeight ?? 0,
+		);
+		updateAnchorPosition(next);
+	};
+
+	const finishPillDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
+		const drag = pillDragRef.current;
+		if (!drag || drag.pointerId !== event.pointerId) {
+			return;
+		}
+		pillDragRef.current = null;
+		setPillDragging(false);
+		try {
+			if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+				event.currentTarget.releasePointerCapture(event.pointerId);
+			}
+		} catch {
+			// Ignore capture release errors for cancelled pointers.
+		}
+		if (drag.moved) {
+			suppressPillClickRef.current = event.type === "pointerup";
+			const latest = latestAnchorPositionRef.current;
+			if (latest) {
+				writeStoredPosition(latest);
+			}
+		}
+	};
+
+	const handlePillClick = () => {
+		if (suppressPillClickRef.current) {
+			suppressPillClickRef.current = false;
+			return;
+		}
+		updateExpanded(true);
+	};
+
+	useEffect(() => {
+		if (devChatState.model && devChatState.model !== selectedModel) {
+			setSelectedModel(devChatState.model);
+			writeStoredModel(devChatState.model);
+		}
+	}, [devChatState.model, selectedModel]);
+
+	useEffect(() => {
+		if (!run.running || run.startedAt === null) {
+			setElapsedSec(0);
+			return;
+		}
+		const startedAt = run.startedAt;
+		const tick = () => {
+			setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+		};
+		tick();
+		const interval = window.setInterval(tick, 1000);
+		return () => window.clearInterval(interval);
+	}, [run.running, run.startedAt]);
 
 	useEffect(() => {
 		pendingImagesRef.current = pendingImages;
@@ -275,10 +582,6 @@ export function DevChatPanel({
 	const modelGroups = useMemo(() => groupModelsByProvider(models), [models]);
 
 	useEffect(() => {
-		entriesRef.current = entries;
-	}, [entries]);
-
-	useEffect(() => {
 		mountedRef.current = true;
 		return () => {
 			mountedRef.current = false;
@@ -289,12 +592,32 @@ export function DevChatPanel({
 		if (expanded) {
 			messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
 		}
-	}, [entries, error, expanded, loading]);
+	}, [activityLabel, entries, error, expanded, loading, run.streamingText, run.streamingTools]);
 
 	const contextSummary = useMemo(
 		() => buildContextSummary(graph, uiState),
 		[graph, uiState],
 	);
+
+	const handleModelChange = (nextModel: string) => {
+		setSelectedModel(nextModel);
+		writeStoredModel(nextModel);
+		void fetch("/api/dev/chat", {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ model: nextModel }),
+		})
+			.then(async (res) => {
+				if (!res.ok) {
+					return;
+				}
+				const parsed = parseDevChatState(await res.json());
+				if (parsed && mountedRef.current) {
+					onDevChatStateChange(parsed);
+				}
+			})
+			.catch(() => undefined);
+	};
 
 	const sendPrompt = useCallback(
 		async (rawText: string) => {
@@ -309,26 +632,23 @@ export function DevChatPanel({
 					: attachedImages.length === 1
 						? "Inspect the attached image."
 						: `Inspect the ${attachedImages.length} attached images.`;
-			entryCounterRef.current += 1;
-			const userEntry: ChatEntry = {
-				id: entryCounterRef.current,
-				role: "user",
-				content: effectiveContent,
-				images: attachedImages,
-			};
-			const nextEntries = [...entriesRef.current, userEntry];
-			entriesRef.current = nextEntries;
-			setEntries(nextEntries);
+
 			setInput("");
 			pendingImagesRef.current = [];
 			setPendingImages([]);
-			setError(null);
-			setLoading(true);
+			setLocalError(null);
+			setSubmitting(true);
 
-			const messages: DevChatMessage[] = nextEntries.map((entry) => ({
-				role: entry.role,
-				content: entry.content,
-			}));
+			const messages: DevChatMessage[] = [
+				...entries.map((entry) => ({
+					role: entry.role,
+					content: entry.content,
+				})),
+				{
+					role: "user",
+					content: effectiveContent,
+				},
+			];
 			const requestBody: DevChatRequest = {
 				messages,
 				uiState: {
@@ -349,53 +669,30 @@ export function DevChatPanel({
 						body: JSON.stringify(requestBody),
 					},
 				);
-				const text = await response.text();
-				let raw: unknown = null;
-				if (text.trim().length > 0) {
-					try {
-						raw = JSON.parse(text);
-					} catch {
-						raw = null;
-					}
-				}
 				if (!mountedRef.current) {
 					return;
 				}
-				if (!response.ok) {
-					setError(parseApiError(raw, `Dev chat failed (${response.status})`));
-					return;
+				if (!response.ok && response.status !== 499) {
+					const errText = await response.text();
+					let errRaw: unknown = null;
+					try {
+						errRaw = errText.trim() ? JSON.parse(errText) : null;
+					} catch {
+						errRaw = null;
+					}
+					setLocalError(parseApiError(errRaw, `Dev chat failed (${response.status})`));
 				}
-				const parsed = parseDevChatResponse(raw);
-				if (!parsed) {
-					setError("Unexpected response format from /api/dev/chat");
-					return;
-				}
-				onGraphUpdate(parsed.graph);
-				setProvider(parsed.provider);
-				if (parsed.opencodeSessionId) {
-					setOpencodeSessionId(parsed.opencodeSessionId);
-				}
-				entryCounterRef.current += 1;
-				const assistantEntry: ChatEntry = {
-					id: entryCounterRef.current,
-					role: "assistant",
-					content: parsed.reply,
-					toolCalls: parsed.toolCalls,
-				};
-				const updated = [...entriesRef.current, assistantEntry];
-				entriesRef.current = updated;
-				setEntries(updated);
 			} catch (err) {
 				if (mountedRef.current) {
-					setError(err instanceof Error ? err.message : "Network error talking to Dev AI");
+					setLocalError(err instanceof Error ? err.message : "Network error talking to Dev AI");
 				}
 			} finally {
 				if (mountedRef.current) {
-					setLoading(false);
+					setSubmitting(false);
 				}
 			}
 		},
-		[loading, onGraphUpdate, opencodeSessionId, selectedModel, sessionId, uiState],
+		[entries, loading, opencodeSessionId, selectedModel, sessionId, uiState],
 	);
 
 	const handleSubmit = (event: FormEvent) => {
@@ -410,13 +707,35 @@ export function DevChatPanel({
 		}
 	};
 
+	const handleStop = () => {
+		void fetch("/api/dev/chat/stop", { method: "POST" })
+			.then(async (res) => {
+				if (!res.ok) {
+					return;
+				}
+				const parsed = parseDevChatState(await res.json());
+				if (parsed && mountedRef.current) {
+					onDevChatStateChange(parsed);
+				}
+			})
+			.catch(() => undefined);
+	};
+
 	const handleClear = () => {
-		entriesRef.current = [];
 		pendingImagesRef.current = [];
-		setEntries([]);
 		setPendingImages([]);
-		setError(null);
-		setOpencodeSessionId(null);
+		setLocalError(null);
+		void fetch("/api/dev/chat", { method: "DELETE" })
+			.then(async (res) => {
+				if (!res.ok) {
+					return;
+				}
+				const parsed = parseDevChatState(await res.json());
+				if (parsed && mountedRef.current) {
+					onDevChatStateChange(parsed);
+				}
+			})
+			.catch(() => undefined);
 	};
 
 	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -469,23 +788,48 @@ export function DevChatPanel({
 		setPendingImages((prev) => prev.filter((_, idx) => idx !== index));
 	};
 
-	const drawerOpen = uiState.panel.kind !== "closed";
-
 	return (
-		<div className={`dev-chat-anchor ${drawerOpen ? "has-drawer-open" : ""}`}>
+		<div
+			ref={anchorRef}
+			className={`dev-chat-anchor ${drawerOpen ? "has-drawer-open" : ""}`}
+			style={
+				anchorPosition
+					? {
+							left: `${anchorPosition.x}px`,
+							top: `${anchorPosition.y}px`,
+							right: "auto",
+							bottom: "auto",
+						}
+					: undefined
+			}
+		>
 			{!expanded ? (
 				<button
 					type="button"
-					className="dev-chat-pill"
-					onClick={() => setExpanded(true)}
-					aria-label="Open Dev AI chat"
+					className={`dev-chat-pill ${loading ? "is-busy" : ""} ${
+						pillDragging ? "is-dragging" : ""
+					}`}
+					title="Drag to move · click to open"
+					onPointerDown={handlePillPointerDown}
+					onPointerMove={handlePillPointerMove}
+					onPointerUp={finishPillDrag}
+					onPointerCancel={finishPillDrag}
+					onClick={handlePillClick}
+					aria-label="Open Dev AI chat (drag to move)"
 				>
-					<span className="dev-chat-dot" aria-hidden="true" />
-					<span className="dev-chat-pill-label">Dev AI</span>
+					<span
+						className={`dev-chat-dot ${loading ? `is-pulsing phase-${activityPhase}` : ""}`}
+						aria-hidden="true"
+					/>
+					<span className="dev-chat-pill-label">
+						{loading ? activityLabel : "Dev AI"}
+					</span>
 					<span className="dev-chat-pill-sep" aria-hidden="true">
 						·
 					</span>
-					<span className="dev-chat-pill-count">{graph.nodes.length}</span>
+					<span className="dev-chat-pill-count">
+						{loading ? `${elapsedSec}s` : graph.nodes.length}
+					</span>
 				</button>
 			) : (
 				<section
@@ -506,7 +850,7 @@ export function DevChatPanel({
 							<button
 								type="button"
 								className="dev-chat-clear"
-								disabled={loading || (entries.length === 0 && error === null)}
+								disabled={entries.length === 0 && error === null && !loading}
 								onClick={handleClear}
 							>
 								Clear
@@ -514,7 +858,7 @@ export function DevChatPanel({
 							<button
 								type="button"
 								className="btn-close"
-								onClick={() => setExpanded(false)}
+								onClick={() => updateExpanded(false)}
 								aria-label="Collapse Dev AI chat"
 							>
 								×
@@ -531,10 +875,7 @@ export function DevChatPanel({
 							className="dev-chat-model-select"
 							value={selectedModel}
 							disabled={loading || models.length === 0}
-							onChange={(event) => {
-								setSelectedModel(event.target.value);
-								writeStoredModel(event.target.value);
-							}}
+							onChange={(event) => handleModelChange(event.target.value)}
 						>
 							{models.length === 0 ? (
 								<option value="">Loading opencode models…</option>
@@ -586,7 +927,7 @@ export function DevChatPanel({
 													{entry.images.map((img, imgIdx) => (
 														<img
 															key={`${entry.id}-img-${imgIdx}`}
-															src={img.dataUrl}
+															src={img.url}
 															alt={img.name}
 															className="dev-chat-bubble-thumb"
 														/>
@@ -599,33 +940,16 @@ export function DevChatPanel({
 								) : (
 									<div key={entry.id} className="dev-chat-row role-assistant">
 										{entry.toolCalls.length > 0 && (
-											<div className="dev-chat-tools">
-												{entry.toolCalls.map((trace, index) => (
-													<details
-														key={`${entry.id}-${trace.name}-${index}`}
-														className={`dev-chat-tool ${trace.isError ? "is-error" : ""}`}
-													>
-														<summary className="dev-chat-tool-summary">
-															<span className="dev-chat-tool-dot" aria-hidden="true" />
-															<span className="dev-chat-tool-name">{trace.name}</span>
-															{trace.isError && <span className="dev-chat-tool-err">error</span>}
-														</summary>
-														<div className="dev-chat-tool-body">
-															<div className="dev-chat-tool-section">
-																<span className="dev-chat-tool-label">Args</span>
-																<pre className="dev-chat-tool-pre">
-																	{formatJsonBlock(trace.args)}
-																</pre>
-															</div>
-															<div className="dev-chat-tool-section">
-																<span className="dev-chat-tool-label">Result</span>
-																<pre className="dev-chat-tool-pre">
-																	{formatJsonBlock(trace.result)}
-																</pre>
-															</div>
-														</div>
-													</details>
-												))}
+											<div
+												className={`dev-chat-tool-line ${
+													entry.toolCalls.some((trace) => trace.isError) ? "is-error" : ""
+												}`}
+												title={summarizeToolCalls(entry.toolCalls)}
+											>
+												<span className="dev-chat-tool-dot" aria-hidden="true" />
+												<span className="dev-chat-tool-line-text">
+													{summarizeToolCalls(entry.toolCalls)}
+												</span>
 											</div>
 										)}
 										<div className="dev-chat-bubble bubble-assistant">{entry.content}</div>
@@ -634,7 +958,20 @@ export function DevChatPanel({
 							)
 						)}
 
-						{loading && <div className="dev-chat-thinking">Thinking…</div>}
+						{loading && (
+							<div className="dev-chat-row role-assistant dev-chat-live-row">
+								{run.streamingText.length > 0 && (
+									<div className="dev-chat-bubble bubble-assistant bubble-streaming">
+										{run.streamingText}
+									</div>
+								)}
+								<div className={`dev-chat-activity phase-${activityPhase}`} role="status">
+									<span className="dev-chat-activity-dot" aria-hidden="true" />
+									<span className="dev-chat-activity-label">{activityLabel}</span>
+									<span className="dev-chat-activity-time">{elapsedSec}s</span>
+								</div>
+							</div>
+						)}
 						{error && (
 							<div className="dev-chat-error" role="alert">
 								{error}
@@ -685,18 +1022,31 @@ export function DevChatPanel({
 							rows={2}
 							value={input}
 							disabled={loading}
+							spellCheck={false}
+							autoCorrect="off"
+							autoCapitalize="off"
 							onChange={(event) => setInput(event.target.value)}
 							onKeyDown={handleKeyDown}
 							onPaste={handlePaste}
 							placeholder="Edit UI, paste screenshot, or drop image…"
 						/>
-						<button
-							type="submit"
-							className="dev-chat-send"
-							disabled={loading || (input.trim().length === 0 && pendingImages.length === 0)}
-						>
-							{loading ? "Thinking…" : "Send"}
-						</button>
+						{loading ? (
+							<button
+								type="button"
+								className="dev-chat-stop"
+								onClick={handleStop}
+							>
+								Stop
+							</button>
+						) : (
+							<button
+								type="submit"
+								className="dev-chat-send"
+								disabled={input.trim().length === 0 && pendingImages.length === 0}
+							>
+								Send
+							</button>
+						)}
 					</form>
 				</section>
 			)}

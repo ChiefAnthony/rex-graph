@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+	computeDagrePositions,
+	computeViewportLayoutMetrics,
+	findDropTargetNode,
+} from "./ui/layout.js";
+import {
 	type ThreadNode,
 	deriveEdgeTone,
 	deriveGraphViews,
@@ -76,6 +81,19 @@ describe("graph view derivation and dependency rules", () => {
 			depsReady: false,
 			rootIds: ["a"],
 		});
+
+		const orchestrator = makeNode({
+			id: "orch",
+			title: "Game Director",
+			mode: "orchestrate",
+			status: "running",
+		});
+		const orchViews = deriveGraphViews([orchestrator]);
+		expect(orchViews.get("orch")).toMatchObject({
+			headerKind: "HEAD",
+			pillLabel: "Orchestrating",
+			pillTone: "purple",
+		});
 	});
 
 	it("rejects self-loops and transitive cycles while allowing diamond dependencies", () => {
@@ -122,5 +140,67 @@ describe("graph view derivation and dependency rules", () => {
 		expect(deriveEdgeTone(draftNode, makeNode({ id: "e", title: "E", status: "draft" }))).toBe(
 			"pending",
 		);
+	});
+
+	it("normalizes high-DPR terminal-browser panes and derives responsive layout modes", () => {
+		const desktop = computeViewportLayoutMetrics(1440, 900, 2);
+		expect(desktop.uiScale).toBe(1);
+		expect(desktop.layoutMode).toBe("wide");
+		expect(desktop.fitMaxZoom).toBe(1.05);
+
+		const highDprHalfPane = computeViewportLayoutMetrics(262, 310, 6.568);
+		expect(highDprHalfPane.uiScale).toBeCloseTo(0.305, 2);
+		expect(highDprHalfPane.layoutMode).toBe("wide");
+		expect(highDprHalfPane.fitMaxZoom).toBeLessThan(0.4);
+
+		const narrowSplit = computeViewportLayoutMetrics(480, 600, 2);
+		expect(narrowSplit.uiScale).toBeLessThan(1);
+		expect(narrowSplit.layoutMode).toBe("compact");
+
+		const tinyPane = computeViewportLayoutMetrics(340, 300, 2);
+		expect(tinyPane.layoutMode).toBe("tight");
+	});
+
+	it("detects drag-and-drop reparent targets, rejects cycles, and preserves dragged sibling order in dagre layout", () => {
+		const rootA = makeNode({
+			id: "a",
+			title: "agy",
+			position: { x: 400, y: 40 },
+			createdAt: 1,
+		});
+		const rootB = makeNode({
+			id: "b",
+			title: "claude",
+			position: { x: 40, y: 40 },
+			createdAt: 2,
+		});
+		const childOfA = makeNode({
+			id: "c",
+			title: "codex",
+			dependsOn: ["a"],
+			position: { x: 400, y: 200 },
+			createdAt: 3,
+		});
+		const nodes = [rootA, rootB, childOfA];
+		const positions = new Map([
+			["a", { x: 400, y: 40 }],
+			["b", { x: 40, y: 40 }],
+			["c", { x: 400, y: 200 }],
+		]);
+
+		expect(findDropTargetNode("b", { x: 410, y: 45 }, nodes, nodes, positions)).toEqual({
+			nodeId: "a",
+			valid: true,
+		});
+
+		expect(findDropTargetNode("a", { x: 405, y: 205 }, nodes, nodes, positions)).toEqual({
+			nodeId: "c",
+			valid: false,
+		});
+
+		expect(findDropTargetNode("b", { x: 800, y: 500 }, nodes, nodes, positions)).toBeNull();
+
+		const laidOut = computeDagrePositions([rootA, rootB]);
+		expect((laidOut.get("b")?.x ?? 0) < (laidOut.get("a")?.x ?? 0)).toBe(true);
 	});
 });

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	type DiscoveredRexAgent,
 	type DockBlockBesideGraphOptions,
 	type RexAdapter,
 	type RexEventSubscription,
@@ -12,6 +13,8 @@ import {
 	type UndockGraphWindowOptions,
 	buildRexEnv,
 	createLiveRexAdapter,
+	detectAgentFromProcessPayload,
+	formatDiscoveredAgentTitle,
 } from "./rex.js";
 import { type GraphServerHandle, createGraphServer } from "./server.js";
 import type {
@@ -130,14 +133,18 @@ class SseFrameCollector {
 					while (boundary !== -1) {
 						const rawChunk = buffer.slice(0, boundary);
 						buffer = buffer.slice(boundary + 2);
-						for (const line of rawChunk.split("\n")) {
-							if (line.startsWith("data: ")) {
-								const parsed: GraphState = JSON.parse(line.slice("data: ".length));
-								const waiter = this.waiters.shift();
-								if (waiter) {
-									waiter(parsed);
-								} else {
-									this.frames.push(parsed);
+						const lines = rawChunk.split("\n");
+						const hasCustomEvent = lines.some((line) => line.startsWith("event:"));
+						if (!hasCustomEvent) {
+							for (const line of lines) {
+								if (line.startsWith("data: ")) {
+									const parsed: GraphState = JSON.parse(line.slice("data: ".length));
+									const waiter = this.waiters.shift();
+									if (waiter) {
+										waiter(parsed);
+									} else {
+										this.frames.push(parsed);
+									}
 								}
 							}
 						}
@@ -307,12 +314,26 @@ describe("rex-graph HTTP/SSE server", () => {
 		expect(childBrief).toContain("Implement endpoint");
 		expect(childBrief).toContain("Mode: build");
 		expect(childBrief).toContain("Schema v1");
-		expect(childBrief).toContain(
-			'When your changes and tests are complete, run: rex-graph done --note "<short summary>"',
-		);
+		expect(childBrief).toContain("rex-graph done --note");
+		expect(childBrief).not.toContain("rex-graph report");
 
 		const persistedSessionPath = path.join(stateDir, "sessions", "sess-1.json");
 		expect(fs.existsSync(persistedSessionPath)).toBe(true);
+
+		const reopenRes = await fetch(
+			`${baseUrl}/api/nodes/${rootCreated.node.id}/reopen?session=sess-1`,
+			{ method: "POST" },
+		);
+		expect(reopenRes.status).toBe(200);
+		const reopened: NodeMutationResponse = await reopenRes.json();
+		expect(reopened.node.status).toBe("needs_you");
+		expect(reopened.node.note).toBe("Schema v1");
+
+		const reopenNotDoneRes = await fetch(
+			`${baseUrl}/api/nodes/${childCreated.node.id}/reopen?session=sess-1`,
+			{ method: "POST" },
+		);
+		expect(reopenNotDoneRes.status).toBe(400);
 	});
 
 	it("rejects dependency cycles with HTTP 400 on PATCH /api/nodes/:id while permitting valid DAG updates", async () => {
@@ -711,7 +732,12 @@ describe("rex-graph HTTP/SSE server", () => {
 			),
 		).toBe(false);
 		expect(
-			calls.some((args) => args[4] === "session.move_block" && args[5]?.includes('"ratio":0.56')),
+			calls.some(
+				(args) =>
+					args[4] === "session.move_block" &&
+					args[5]?.includes('"side":"before"') &&
+					args[5]?.includes('"ratio":0.68'),
+			),
 		).toBe(true);
 		expect(
 			calls.some(
@@ -720,5 +746,341 @@ describe("rex-graph HTTP/SSE server", () => {
 					args[5] === JSON.stringify({ block_id: "blk-target" }),
 			),
 		).toBe(true);
+	});
+
+	it("detects running agent processes and adopts existing session agents as external HEAD nodes without closing or detaching them", async () => {
+		expect(
+			detectAgentFromProcessPayload({
+				foreground: { name: "agy", path: "/Users/anthony/.local/bin/agy", cwd: "/tmp/proj" },
+			}),
+		).toEqual({ agent: "agy", cwd: "/tmp/proj" });
+
+		expect(
+			detectAgentFromProcessPayload({
+				foreground: { name: "2.1.14", cwd: "/tmp/proj" },
+			}),
+		).toEqual({ agent: "claude", cwd: "/tmp/proj" });
+
+		expect(
+			detectAgentFromProcessPayload({
+				foreground: { name: "rg", cwd: "/tmp/proj" },
+				ancestors: [{ name: "codex", cwd: "/tmp/proj" }],
+			}),
+		).toEqual({ agent: "codex", cwd: "/tmp/proj" });
+
+		expect(
+			detectAgentFromProcessPayload({
+				foreground: { name: "zsh", cwd: "/tmp/proj" },
+			}),
+		).toBeNull();
+
+		expect(
+			detectAgentFromProcessPayload({
+				foreground: { name: "terminal-browser", cwd: "/tmp/proj" },
+			}),
+		).toBeNull();
+
+		expect(
+			formatDiscoveredAgentTitle({
+				agent: "agy",
+				terminalTitle: "agy",
+				blockLabel: "shell",
+				windowLabel: "Window 7826a922",
+				cwd: "/tmp/rex-graph",
+			}),
+		).toBe("agy · rex-graph");
+
+		const discoveredAgents: DiscoveredRexAgent[] = [
+			{
+				blockId: "blk-existing-agy",
+				windowId: "win-main",
+				windowLabel: "Window 7826a922",
+				blockLabel: "shell",
+				agent: "agy",
+				title: "agy · rex-graph",
+				cwd: "/tmp/rex-graph",
+			},
+		];
+		const focusedBlocks: string[] = [];
+		const { baseUrl, stateDir, fakeRex, handle } = await startTestServer();
+		await handle.close();
+
+		const customRex: RexAdapter = {
+			...fakeRex.adapter,
+			async focusBlock(_sessionId: string, blockId: string): Promise<void> {
+				focusedBlocks.push(blockId);
+			},
+			async listSessionAgents(
+				_sessionId: string,
+				excludeBlockIds?: ReadonlySet<string>,
+			): Promise<readonly DiscoveredRexAgent[]> {
+				return discoveredAgents.filter((item) => !excludeBlockIds?.has(item.blockId));
+			},
+		};
+		const server = createGraphServer({
+			port: 0,
+			stateDir,
+			rex: customRex,
+		});
+		runningServers.push(server);
+		const port = await server.start();
+		const url = `http://127.0.0.1:${port}`;
+		void baseUrl;
+
+		const registerRes = await fetch(`${url}/api/register-view?session=adopt-sess`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ windowId: "win-main", graphBlockId: "blk-graph" }),
+		});
+		expect(registerRes.status).toBe(200);
+		const registered: GraphResponse = await registerRes.json();
+		expect(registered.graph.nodes).toHaveLength(1);
+		const headNode = registered.graph.nodes[0];
+		expect(headNode?.agent).toBe("agy");
+		expect(headNode?.blockId).toBe("blk-existing-agy");
+		expect(headNode?.external).toBe(true);
+		expect(headNode?.dependsOn).toEqual([]);
+		expect(headNode?.status).toBe("running");
+
+		const focusRes = await fetch(`${url}/api/dock?session=adopt-sess`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ nodeId: headNode?.id ?? null, focus: true }),
+		});
+		expect(focusRes.status).toBe(200);
+		expect(fakeRex.docked).toHaveLength(1);
+		expect(fakeRex.docked[0]?.targetBlockId).toBe("blk-existing-agy");
+		expect(fakeRex.docked[0]?.focus).toBe(true);
+
+		const childRes = await fetch(`${url}/api/nodes?session=adopt-sess`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				title: "Follow-up task",
+				agent: "codex",
+				mode: "build",
+				cwd: stateDir,
+				autoStart: true,
+			}),
+		});
+		expect(childRes.status).toBe(201);
+		const child: NodeMutationResponse = await childRes.json();
+		const dockChildRes = await fetch(`${url}/api/dock?session=adopt-sess`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ nodeId: child.node.id, focus: false }),
+		});
+		expect(dockChildRes.status).toBe(200);
+		expect(fakeRex.docked[1]?.managedBlockIds?.has("blk-existing-agy")).toBe(true);
+		expect(fakeRex.docked[1]?.managedBlockIds?.has(child.node.blockId ?? "")).toBe(true);
+		void focusedBlocks;
+
+		const delHeadRes = await fetch(
+			`${url}/api/nodes/${encodeURIComponent(headNode?.id ?? "")}?session=adopt-sess`,
+			{ method: "DELETE" },
+		);
+		expect(delHeadRes.status).toBe(200);
+		expect(fakeRex.closedBlocks.some((entry) => entry.blockId === "blk-existing-agy")).toBe(false);
+
+		const afterDeleteRes = await fetch(`${url}/api/register-view?session=adopt-sess`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ windowId: "win-main", graphBlockId: "blk-graph" }),
+		});
+		expect(afterDeleteRes.status).toBe(200);
+		const afterDelete: GraphResponse = await afterDeleteRes.json();
+		expect(afterDelete.graph.nodes.some((n) => n.blockId === "blk-existing-agy")).toBe(false);
+	});
+
+	it("supports immediate recursive delegation, parent completion callbacks, mid-task reports, direct send, and output capture", async () => {
+		const sentMessages: Array<{ readonly blockId: string; readonly text: string }> = [];
+		const stateDir = makeTempDir("rex-graph-delegate-");
+		const fakeRex = createFakeRex();
+		const customRex: RexAdapter = {
+			...fakeRex.adapter,
+			async sendTextToBlock(_sessionId: string, blockId: string, text: string): Promise<void> {
+				sentMessages.push({ blockId, text });
+			},
+			async captureBlockOutput(_sessionId: string, blockId: string): Promise<string> {
+				return `live output from ${blockId}\nExporting tree.glb...`;
+			},
+		};
+		const handle = createGraphServer({
+			port: 0,
+			stateDir,
+			rex: customRex,
+		});
+		runningServers.push(handle);
+		const port = await handle.start();
+		const baseUrl = `http://127.0.0.1:${port}`;
+
+		const headRes = await fetch(`${baseUrl}/api/nodes?session=game-dev`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				title: "Game Director",
+				agent: "agy",
+				mode: "orchestrate",
+				cwd: stateDir,
+			}),
+		});
+		expect(headRes.status).toBe(201);
+		const head: NodeMutationResponse = await headRes.json();
+		expect(head.node.status).toBe("running");
+
+		const childRes = await fetch(`${baseUrl}/api/nodes?session=game-dev`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				title: "Forest Assets Lead",
+				agent: "claude",
+				mode: "orchestrate",
+				prompt: "Build forest Blender assets",
+				cwd: stateDir,
+				dependsOn: [head.node.id],
+				startNow: true,
+			}),
+		});
+		expect(childRes.status).toBe(201);
+		const child: NodeMutationResponse = await childRes.json();
+		expect(child.node.status).toBe("running");
+		expect(child.node.blockId).not.toBeNull();
+
+		const subChildRes = await fetch(`${baseUrl}/api/nodes?session=game-dev`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				title: "Blender Tree Worker",
+				agent: "opencode",
+				mode: "build",
+				prompt: "Model low-poly pine tree in Blender",
+				cwd: stateDir,
+				dependsOn: [child.node.id],
+				startNow: true,
+			}),
+		});
+		expect(subChildRes.status).toBe(201);
+		const subChild: NodeMutationResponse = await subChildRes.json();
+		expect(subChild.node.status).toBe("running");
+		expect(subChild.node.blockId).not.toBeNull();
+
+		const headBrief = fs.readFileSync(path.join(stateDir, "briefs", `${head.node.id}.md`), "utf8");
+		expect(headBrief).toContain("Mode: orchestrate");
+		expect(headBrief).toContain("rex-graph delegate");
+
+		const subChildBrief = fs.readFileSync(
+			path.join(stateDir, "briefs", `${subChild.node.id}.md`),
+			"utf8",
+		);
+		expect(subChildBrief).toContain("rex-graph report");
+		expect(subChildBrief).toContain("parent orchestrator");
+
+		const sendRes = await fetch(
+			`${baseUrl}/api/nodes/${encodeURIComponent(child.node.id)}/send?session=game-dev`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					fromNodeId: head.node.id,
+					message: "Keep polycount under 2k tris",
+				}),
+			},
+		);
+		expect(sendRes.status).toBe(200);
+		expect(sentMessages.at(-1)?.blockId).toBe(child.node.blockId);
+		expect(sentMessages.at(-1)?.text).toContain("Game Director");
+		expect(sentMessages.at(-1)?.text).toContain("Keep polycount under 2k tris");
+
+		const outputRes = await fetch(
+			`${baseUrl}/api/nodes/${encodeURIComponent(subChild.node.id)}/output?session=game-dev&lines=40`,
+		);
+		expect(outputRes.status).toBe(200);
+		const outputJson = await outputRes.json();
+		expect(outputJson.output).toContain("Exporting tree.glb...");
+
+		const reportRes = await fetch(
+			`${baseUrl}/api/nodes/${encodeURIComponent(subChild.node.id)}/report?session=game-dev`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ message: "Need confirmation on bark texture size" }),
+			},
+		);
+		expect(reportRes.status).toBe(200);
+		expect(sentMessages.at(-1)?.blockId).toBe(child.node.blockId);
+		expect(sentMessages.at(-1)?.text).toContain("Blender Tree Worker");
+		expect(sentMessages.at(-1)?.text).toContain("bark texture size");
+
+		const subDoneRes = await fetch(
+			`${baseUrl}/api/nodes/${encodeURIComponent(subChild.node.id)}/done?session=game-dev`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ note: "Exported assets/models/pine_tree.glb (1.4k tris)." }),
+			},
+		);
+		expect(subDoneRes.status).toBe(200);
+		const subDone: MarkDoneResponse = await subDoneRes.json();
+		expect(subDone.notifiedParentIds).toEqual([child.node.id]);
+		expect(sentMessages.at(-1)?.blockId).toBe(child.node.blockId);
+		expect(sentMessages.at(-1)?.text).toContain("1/1 children done");
+		expect(sentMessages.at(-1)?.text).toContain("pine_tree.glb");
+
+		const childDoneRes = await fetch(
+			`${baseUrl}/api/nodes/${encodeURIComponent(child.node.id)}/done?session=game-dev`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ note: "All forest assets exported and verified." }),
+			},
+		);
+		expect(childDoneRes.status).toBe(200);
+		const childDone: MarkDoneResponse = await childDoneRes.json();
+		expect(childDone.notifiedParentIds).toEqual([head.node.id]);
+		expect(sentMessages.at(-1)?.blockId).toBe(head.node.blockId);
+		expect(sentMessages.at(-1)?.text).toContain("Forest Assets Lead");
+		expect(sentMessages.at(-1)?.text).toContain("All forest assets exported and verified.");
+
+		const threadParentRes = await fetch(`${baseUrl}/api/nodes?session=game-dev`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				title: "Architecture Discussion",
+				agent: "claude",
+				mode: "discuss",
+				cwd: stateDir,
+			}),
+		});
+		expect(threadParentRes.status).toBe(201);
+		const threadParent: NodeMutationResponse = await threadParentRes.json();
+
+		const threadChildRes = await fetch(`${baseUrl}/api/nodes?session=game-dev`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				title: "Scratch Exploration",
+				agent: "opencode",
+				mode: "build",
+				cwd: stateDir,
+				dependsOn: [threadParent.node.id],
+				startNow: true,
+			}),
+		});
+		expect(threadChildRes.status).toBe(201);
+		const threadChild: NodeMutationResponse = await threadChildRes.json();
+
+		const beforeCount = sentMessages.length;
+		const threadChildDoneRes = await fetch(
+			`${baseUrl}/api/nodes/${encodeURIComponent(threadChild.node.id)}/done?session=game-dev`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ note: "Done with exploration" }),
+			},
+		);
+		expect(threadChildDoneRes.status).toBe(200);
+		const threadChildDone: MarkDoneResponse = await threadChildDoneRes.json();
+		expect(threadChildDone.notifiedParentIds ?? []).toEqual([]);
+		expect(sentMessages.length).toBe(beforeCount);
 	});
 });

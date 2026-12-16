@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -13,6 +13,7 @@ import {
 	handleMcpJsonRpc,
 	listOpenCodeModels,
 	makeMcpParseErrorResponse,
+	persistDevChatImages,
 	runDevChat,
 } from "./mcp.js";
 import {
@@ -28,9 +29,15 @@ import {
 	type CreateNodeInput,
 	DEFAULT_PORT,
 	type DerivedNodeView,
+	type DevChatAttachment,
+	type DevChatEntry,
 	type DevChatImage,
 	type DevChatMessage,
 	type DevChatRequest,
+	type DevChatRunState,
+	type DevChatState,
+	type DevChatStreamEvent,
+	type DevChatToolTrace,
 	type DockInput,
 	type GraphResponse,
 	type GraphState,
@@ -41,9 +48,13 @@ import {
 	type NodeMutationResponse,
 	type NodePosition,
 	type NodeStatus,
+	type ReadThreadOutputResponse,
 	type RegisterViewInput,
+	type SendMessageInput,
+	type SendMessageResponse,
 	type ThreadMode,
 	type ThreadNode,
+	type UiBundleVersion,
 	type UiClientState,
 	type UiPanelSummary,
 	type UiStatusFilter,
@@ -63,6 +74,8 @@ export interface GraphServerOptions {
 	readonly projectRoot?: string;
 	readonly rex?: RexAdapter;
 	readonly devMode?: boolean;
+	readonly hotReload?: boolean;
+	readonly watchUiDist?: boolean;
 	readonly opencodeBin?: string;
 	readonly claudeBin?: string;
 	readonly devChatProvider?: DevChatProvider;
@@ -89,6 +102,8 @@ interface SessionContext {
 	readonly sseClients: Set<http.ServerResponse>;
 	readonly pendingCommands: Map<string, PendingAppCommand>;
 	readonly seenWorking: Set<string>;
+	readonly dismissedBlockIds: Set<string>;
+	agentsScanned: boolean;
 	subscription: RexEventSubscription | null;
 	queue: Promise<void>;
 }
@@ -174,6 +189,7 @@ function parsePersistedNode(raw: unknown): ThreadNode | null {
 		dependsOn: raw.dependsOn,
 		status: raw.status,
 		blockId: raw.blockId,
+		...(raw.external === true ? { external: true } : {}),
 		note: raw.note,
 		createdAt: raw.createdAt,
 		updatedAt: raw.updatedAt,
@@ -263,6 +279,9 @@ function parseCreateNodeInput(raw: unknown): ParseResult<CreateNodeInput> {
 	if (raw.autoStart !== undefined && typeof raw.autoStart !== "boolean") {
 		return { kind: "error", message: "autoStart must be a boolean" };
 	}
+	if (raw.startNow !== undefined && typeof raw.startNow !== "boolean") {
+		return { kind: "error", message: "startNow must be a boolean" };
+	}
 	if (raw.dependsOn !== undefined && !isStringArray(raw.dependsOn)) {
 		return { kind: "error", message: "dependsOn must be an array of node IDs" };
 	}
@@ -283,8 +302,27 @@ function parseCreateNodeInput(raw: unknown): ParseResult<CreateNodeInput> {
 			...(raw.cwd !== undefined ? { cwd: raw.cwd.trim() } : {}),
 			...(raw.worktree !== undefined ? { worktree: raw.worktree } : {}),
 			...(raw.autoStart !== undefined ? { autoStart: raw.autoStart } : {}),
+			...(raw.startNow !== undefined ? { startNow: raw.startNow } : {}),
 			...(raw.dependsOn !== undefined ? { dependsOn: [...new Set(raw.dependsOn)] } : {}),
 			...(position !== undefined ? { position } : {}),
+		},
+	};
+}
+
+function parseSendMessageInput(raw: unknown): ParseResult<SendMessageInput> {
+	if (!isRecord(raw) || typeof raw.message !== "string" || raw.message.trim().length === 0) {
+		return { kind: "error", message: "message must be a non-empty string" };
+	}
+	if (raw.fromNodeId !== undefined && typeof raw.fromNodeId !== "string") {
+		return { kind: "error", message: "fromNodeId must be a string" };
+	}
+	return {
+		kind: "ok",
+		value: {
+			message: raw.message.trim(),
+			...(typeof raw.fromNodeId === "string" && raw.fromNodeId.trim().length > 0
+				? { fromNodeId: raw.fromNodeId.trim() }
+				: {}),
 		},
 	};
 }
@@ -724,27 +762,55 @@ function writeNodeBrief(
 	}
 
 	if (node.dependsOn.length > 0) {
-		lines.push("", "## Upstream Context");
+		lines.push("", "## Parent / Upstream Context");
 		for (const depId of node.dependsOn) {
 			const parent = byId.get(depId);
 			if (!parent) {
 				continue;
 			}
-			lines.push("", `### ${parent.title} (${parent.id})`);
-			lines.push(parent.note.trim().length > 0 ? parent.note.trim() : "(completed)");
+			lines.push("", `### ${parent.title} (${parent.id}, ${parent.agent}, ${parent.status})`);
+			lines.push(
+				parent.note.trim().length > 0
+					? parent.note.trim()
+					: parent.status === "done"
+						? "(completed)"
+						: "(active parent orchestrator)",
+			);
 		}
 	}
 
-	lines.push("", "## Prompt", "", node.prompt.trim().length > 0 ? node.prompt.trim() : node.title);
+	lines.push("", "## Task Prompt", "", node.prompt.trim().length > 0 ? node.prompt.trim() : node.title);
 
-	lines.push("", "## Completion", "");
-	if (node.mode === "build") {
+	const orchestratorParents = node.dependsOn
+		.map((depId) => byId.get(depId))
+		.filter((parent): parent is ThreadNode => parent !== undefined && parent.mode === "orchestrate");
+
+	lines.push("", "## Mode & Reporting", "");
+	if (node.mode === "orchestrate") {
 		lines.push(
-			'When your changes and tests are complete, run: rex-graph done --note "<short summary>"',
+			"- Mode is **orchestrate**. Break work into specialized child threads and delegate immediately using:",
+			'  `rex-graph delegate "<title>" --agent claude|codex|opencode|agy|pi --prompt "<detailed instructions>"`',
+			"- Inspect child status with `rex-graph ls`, read live pane output with `rex-graph read <nodeId>`, and steer running children with `rex-graph send <nodeId> \"<message>\"`.",
+			"- Delegated children will automatically deliver their completion summary back into this terminal when they finish.",
+		);
+		if (orchestratorParents.length > 0) {
+			lines.push(
+				'- When your entire delegated sub-tree is complete, run: `rex-graph done --note "<summary>"` to report back to your parent orchestrator.',
+			);
+		}
+	} else if (orchestratorParents.length > 0) {
+		lines.push(
+			'- You were delegated work by an orchestrator. When your work is finished, run: `rex-graph done --note "<concise summary of files created/changed and results>"` (your summary is automatically delivered back to your parent orchestrator).',
+			'- To send a progress update or ask your orchestrator a question mid-task without finishing, run: `rex-graph report "<message>"`.',
+			'- To delegate further sub-tasks, run: `rex-graph delegate "<title>" --agent claude|codex|opencode|agy|pi --prompt "<instructions>"`.',
+		);
+	} else if (node.mode === "build") {
+		lines.push(
+			'- When your changes and tests are complete, run: `rex-graph done --note "<short summary>"` (this hands off your summary to any downstream waiting threads).',
 		);
 	} else {
 		lines.push(
-			"Mode is discuss. Present your analysis or proposal clearly in this terminal and wait for user input.",
+			"- Mode is discuss (thread mode). Present your analysis or proposal clearly in this terminal and wait for user input.",
 		);
 	}
 	lines.push("");
@@ -806,6 +872,163 @@ function generateNodeId(existingIds: ReadonlySet<string>): string {
 	return `n-${randomBytes(6).toString("hex")}`;
 }
 
+const IDLE_DEV_CHAT_RUN: DevChatRunState = {
+	running: false,
+	phase: "starting",
+	label: "",
+	startedAt: null,
+	streamingText: "",
+	streamingTools: [],
+};
+
+function parsePersistedDevChatAttachment(raw: unknown): DevChatAttachment | null {
+	if (
+		!isRecord(raw) ||
+		typeof raw.name !== "string" ||
+		typeof raw.mimeType !== "string" ||
+		typeof raw.url !== "string"
+	) {
+		return null;
+	}
+	return { name: raw.name, mimeType: raw.mimeType, url: raw.url };
+}
+
+function parsePersistedDevChatToolTrace(raw: unknown): DevChatToolTrace | null {
+	if (!isRecord(raw) || typeof raw.name !== "string") {
+		return null;
+	}
+	return {
+		name: raw.name,
+		args: isRecord(raw.args) ? raw.args : {},
+		result: raw.result,
+		...(typeof raw.isError === "boolean" ? { isError: raw.isError } : {}),
+	};
+}
+
+function parsePersistedDevChatEntry(raw: unknown): DevChatEntry | null {
+	if (
+		!isRecord(raw) ||
+		typeof raw.id !== "number" ||
+		typeof raw.content !== "string" ||
+		typeof raw.createdAt !== "number"
+	) {
+		return null;
+	}
+	if (raw.role === "user") {
+		const images: DevChatAttachment[] = [];
+		if (Array.isArray(raw.images)) {
+			for (const item of raw.images) {
+				const parsed = parsePersistedDevChatAttachment(item);
+				if (parsed) {
+					images.push(parsed);
+				}
+			}
+		}
+		return {
+			id: raw.id,
+			role: "user",
+			content: raw.content,
+			images,
+			createdAt: raw.createdAt,
+		};
+	}
+	if (raw.role === "assistant") {
+		const toolCalls: DevChatToolTrace[] = [];
+		if (Array.isArray(raw.toolCalls)) {
+			for (const item of raw.toolCalls) {
+				const parsed = parsePersistedDevChatToolTrace(item);
+				if (parsed) {
+					toolCalls.push(parsed);
+				}
+			}
+		}
+		return {
+			id: raw.id,
+			role: "assistant",
+			content: raw.content,
+			toolCalls,
+			createdAt: raw.createdAt,
+		};
+	}
+	return null;
+}
+
+function loadPersistedDevChatState(stateDir: string): DevChatState {
+	const filePath = path.join(stateDir, "dev-chat.json");
+	if (fs.existsSync(filePath)) {
+		try {
+			const raw: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+			if (isRecord(raw)) {
+				const entries: DevChatEntry[] = [];
+				if (Array.isArray(raw.entries)) {
+					for (const item of raw.entries) {
+						const parsed = parsePersistedDevChatEntry(item);
+						if (parsed) {
+							entries.push(parsed);
+						}
+					}
+				}
+				return {
+					entries,
+					opencodeSessionId:
+						typeof raw.opencodeSessionId === "string" && raw.opencodeSessionId.length > 0
+							? raw.opencodeSessionId
+							: null,
+					model: typeof raw.model === "string" && raw.model.length > 0 ? raw.model : null,
+					provider:
+						typeof raw.provider === "string" && raw.provider.length > 0 ? raw.provider : "opencode",
+					error: null,
+					run: IDLE_DEV_CHAT_RUN,
+				};
+			}
+		} catch {
+			void 0;
+		}
+	}
+	return {
+		entries: [],
+		opencodeSessionId: null,
+		model: null,
+		provider: "opencode",
+		error: null,
+		run: IDLE_DEV_CHAT_RUN,
+	};
+}
+
+function saveDevChatState(stateDir: string, state: DevChatState): void {
+	fs.mkdirSync(stateDir, { recursive: true });
+	const filePath = path.join(stateDir, "dev-chat.json");
+	const tmpPath = `${filePath}.${randomBytes(4).toString("hex")}.tmp`;
+	const persisted = {
+		entries: state.entries,
+		opencodeSessionId: state.opencodeSessionId,
+		model: state.model,
+		provider: state.provider,
+	};
+	fs.writeFileSync(tmpPath, `${JSON.stringify(persisted, null, "\t")}\n`, "utf8");
+	fs.renameSync(tmpPath, filePath);
+}
+
+function readUiBundleVersion(uiDistDir: string): UiBundleVersion {
+	const indexPath = path.join(uiDistDir, "index.html");
+	if (!fs.existsSync(indexPath)) {
+		return { jsSrc: null, cssHref: null };
+	}
+	try {
+		const html = fs.readFileSync(indexPath, "utf8");
+		const jsMatch = /<script\b[^>]*\bsrc="([^"]+)"/i.exec(html);
+		const cssMatch =
+			/<link\b[^>]*\brel="stylesheet"[^>]*\bhref="([^"]+)"/i.exec(html) ??
+			/<link\b[^>]*\bhref="([^"]+)"[^>]*\brel="stylesheet"/i.exec(html);
+		return {
+			jsSrc: jsMatch?.[1] ?? null,
+			cssHref: cssMatch?.[1] ?? null,
+		};
+	} catch {
+		return { jsSrc: null, cssHref: null };
+	}
+}
+
 function contentTypeForExtension(ext: string): string {
 	switch (ext) {
 		case ".html":
@@ -822,6 +1045,13 @@ function contentTypeForExtension(ext: string): string {
 			return "application/json; charset=utf-8";
 		case ".png":
 			return "image/png";
+		case ".jpg":
+		case ".jpeg":
+			return "image/jpeg";
+		case ".webp":
+			return "image/webp";
+		case ".gif":
+			return "image/gif";
 		case ".ico":
 			return "image/x-icon";
 		default:
@@ -860,10 +1090,12 @@ function tryServeStaticFile(
 		}
 	}
 	const content = fs.readFileSync(candidateFile);
+	const ext = path.extname(candidateFile).toLowerCase();
 	res.writeHead(200, {
 		...CORS_HEADERS,
-		"Content-Type": contentTypeForExtension(path.extname(candidateFile).toLowerCase()),
+		"Content-Type": contentTypeForExtension(ext),
 		"Content-Length": content.byteLength,
+		...(ext === ".html" ? { "Cache-Control": "no-cache" } : {}),
 	});
 	res.end(content);
 	return true;
@@ -883,6 +1115,7 @@ function applyNodeUpdates(existing: ThreadNode, input: UpdateNodeInput, now: num
 		dependsOn: input.dependsOn ?? existing.dependsOn,
 		status: existing.status,
 		blockId: existing.blockId,
+		...(existing.external ? { external: true } : {}),
 		note: input.note ?? existing.note,
 		createdAt: existing.createdAt,
 		updatedAt: now,
@@ -919,12 +1152,60 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 
 	const sessions = new Map<string, SessionContext>();
 	const traceRegistry = createMcpTraceRegistry();
+	const projectRoot = options?.projectRoot ?? path.resolve(import.meta.dirname, "../..");
+	let devChatState: DevChatState = loadPersistedDevChatState(stateDir);
+	let nextDevChatEntryId =
+		devChatState.entries.reduce((max, entry) => Math.max(max, entry.id), 0) + 1;
+	let activeDevChatAbort: AbortController | null = null;
+	let currentUiVersion: UiBundleVersion = readUiBundleVersion(uiDistDir);
+	let pendingBackendRestart = false;
+	let restarting = false;
 	let closed = false;
+
+	const watchers: fs.FSWatcher[] = [];
+	const reloadTimers = new Set<NodeJS.Timeout>();
 
 	const isDevModeRequest = (req: http.IncomingMessage): boolean =>
 		options?.devMode !== false ||
 		process.env.REX_GRAPH_DEV === "1" ||
 		getHeaderValue(req, "x-rex-graph-dev") === "1";
+
+	const broadcastGlobalEvent = (eventName: string, payload: unknown): void => {
+		const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+		for (const session of sessions.values()) {
+			for (const client of session.sseClients) {
+				if (client.writableEnded || client.destroyed) {
+					session.sseClients.delete(client);
+					continue;
+				}
+				client.write(frame);
+			}
+		}
+	};
+
+	const broadcastDevChat = (): void => {
+		broadcastGlobalEvent("dev_chat", devChatState);
+	};
+
+	const persistAndBroadcastDevChat = (): void => {
+		saveDevChatState(stateDir, devChatState);
+		broadcastDevChat();
+	};
+
+	const checkUiVersionAndBroadcast = (): void => {
+		if (closed) {
+			return;
+		}
+		const next = readUiBundleVersion(uiDistDir);
+		if (
+			next.jsSrc === currentUiVersion.jsSrc &&
+			next.cssHref === currentUiVersion.cssHref
+		) {
+			return;
+		}
+		currentUiVersion = next;
+		broadcastGlobalEvent("ui_version", currentUiVersion);
+	};
 
 	const broadcast = (session: SessionContext): void => {
 		const frame = `data: ${JSON.stringify(session.graph)}\n\n`;
@@ -1047,6 +1328,8 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 			sseClients: new Set(),
 			pendingCommands: new Map(),
 			seenWorking: new Set(),
+			dismissedBlockIds: new Set(),
+			agentsScanned: loaded.graph.nodes.length > 0,
 			subscription: null,
 			queue: Promise.resolve(),
 		};
@@ -1118,6 +1401,80 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 		return `http://127.0.0.1:${configuredPort}`;
 	};
 
+	const adoptExistingSessionAgents = async (session: SessionContext): Promise<boolean> => {
+		if (!rex.listSessionAgents || closed) {
+			session.agentsScanned = true;
+			return false;
+		}
+		const excludeBlockIds = new Set<string>(session.dismissedBlockIds);
+		if (session.graph.view.graphBlockId) {
+			excludeBlockIds.add(session.graph.view.graphBlockId);
+		}
+		for (const node of session.graph.nodes) {
+			if (node.blockId !== null) {
+				excludeBlockIds.add(node.blockId);
+			}
+		}
+		const discovered = await rex.listSessionAgents(session.graph.sessionId, excludeBlockIds);
+		session.agentsScanned = true;
+		if (closed) {
+			return false;
+		}
+		const trackedNow = new Set<string>(excludeBlockIds);
+		for (const node of session.graph.nodes) {
+			if (node.blockId !== null) {
+				trackedNow.add(node.blockId);
+			}
+		}
+		const eligible = discovered.filter(
+			(item) => !trackedNow.has(item.blockId) && !session.dismissedBlockIds.has(item.blockId),
+		);
+		if (eligible.length === 0) {
+			return false;
+		}
+		const graphWindowId = session.graph.view.windowId;
+		const ordered = [...eligible].sort((a, b) => {
+			const aInGraphWin = graphWindowId !== null && a.windowId === graphWindowId ? 1 : 0;
+			const bInGraphWin = graphWindowId !== null && b.windowId === graphWindowId ? 1 : 0;
+			return bInGraphWin - aInGraphWin;
+		});
+
+		const now = Date.now();
+		const existingIds = new Set(session.graph.nodes.map((node) => node.id));
+		const adoptedNodes: ThreadNode[] = ordered.map((item, idx) => {
+			const id = generateNodeId(existingIds);
+			existingIds.add(id);
+			return {
+				id,
+				title: item.title,
+				agent: item.agent,
+				mode: "discuss",
+				prompt: "",
+				cwd: item.cwd,
+				worktree: false,
+				worktreeBranch: null,
+				autoStart: true,
+				dependsOn: [],
+				status: "running",
+				blockId: item.blockId,
+				external: true,
+				note: "",
+				createdAt: now + idx,
+				updatedAt: now + idx,
+			};
+		});
+
+		session.graph = {
+			...session.graph,
+			defaultCwd:
+				session.graph.nodes.length === 0 && ordered[0]?.cwd
+					? ordered[0].cwd
+					: session.graph.defaultCwd,
+			nodes: [...session.graph.nodes, ...adoptedNodes],
+		};
+		return true;
+	};
+
 	const startNodeInSession = async (
 		session: SessionContext,
 		nodeId: string,
@@ -1133,6 +1490,14 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 			worktreeBranch: worktreeInfo.worktreeBranch,
 		};
 		const briefPath = writeNodeBrief(stateDir, preparedNode, session.graph.nodes);
+		const byId = new Map(session.graph.nodes.map((n) => [n.id, n]));
+		const hasUpstreamNote = preparedNode.dependsOn.some(
+			(depId) => (byId.get(depId)?.note.trim().length ?? 0) > 0,
+		);
+		const skipKickstart =
+			preparedNode.prompt.trim().length === 0 &&
+			!hasUpstreamNote &&
+			preparedNode.mode === "discuss";
 		const { blockId } = await rex.spawnDetachedAgent({
 			sessionId: session.graph.sessionId,
 			nodeId: preparedNode.id,
@@ -1141,6 +1506,7 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 			agent: preparedNode.agent,
 			briefPath,
 			serverUrl: resolveServerUrl(),
+			...(skipKickstart ? { skipKickstart: true } : {}),
 		});
 		const startedNode: ThreadNode = {
 			...preparedNode,
@@ -1217,7 +1583,7 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 			const allDepsDone = dependsOn.every(
 				(depId) => existingById.get(depId)?.status === "done",
 			);
-			if (newNode.autoStart && allDepsDone) {
+			if (input.startNow === true || (newNode.autoStart && allDepsDone)) {
 				try {
 					finalNode = await startNodeInSession(session, newNode.id);
 				} catch (err) {
@@ -1326,7 +1692,23 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 			};
 			if (blockIdToClose) {
 				session.seenWorking.delete(blockIdToClose);
-				await rex.closeBlock(sessionId, blockIdToClose);
+				session.dismissedBlockIds.add(blockIdToClose);
+				if (!existing.external) {
+					await rex.closeBlock(sessionId, blockIdToClose);
+				} else if (session.graph.view.graphBlockId) {
+					try {
+						await rex.dockBlockBesideGraph({
+							sessionId,
+							windowId: session.graph.view.windowId,
+							graphBlockId: session.graph.view.graphBlockId,
+							targetBlockId: blockIdToClose,
+							focus: false,
+							managedBlockIds: new Set(),
+						});
+					} catch {
+						void 0;
+					}
+				}
 			}
 			persistAndBroadcast(session);
 			return { graph: session.graph };
@@ -1344,7 +1726,10 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 			if (!existing) {
 				throw new ActionError(404, `Node ${targetId} not found`);
 			}
-			if (existing.status !== "draft") {
+			if (existing.blockId !== null) {
+				throw new ActionError(400, `Node ${targetId} already has an active terminal block`);
+			}
+			if (existing.status !== "draft" && !force) {
 				throw new ActionError(400, `Node ${targetId} is not in draft status`);
 			}
 			if (!force) {
@@ -1393,11 +1778,170 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 				startedIds.push(readyId);
 			}
 
+			const notifiedParentIds: string[] = [];
+			if (rex.sendTextToBlock && doneNode.dependsOn.length > 0) {
+				const summary = doneNode.note.trim() || "(no summary note provided)";
+				for (const parentId of doneNode.dependsOn) {
+					const parent = session.graph.nodes.find((n) => n.id === parentId);
+					if (
+						!parent ||
+						parent.mode !== "orchestrate" ||
+						parent.blockId === null ||
+						parent.status === "done"
+					) {
+						continue;
+					}
+					const siblings = session.graph.nodes.filter((n) => n.dependsOn.includes(parent.id));
+					const doneSiblings = siblings.filter((n) => n.status === "done").length;
+					const callbackText = `[rex-graph] Child "${doneNode.title}" (${doneNode.id}, ${doneNode.agent}) finished (${doneSiblings}/${siblings.length} children done). Summary: ${summary}`;
+					try {
+						await rex.sendTextToBlock(sessionId, parent.blockId, callbackText);
+						notifiedParentIds.push(parent.id);
+					} catch {
+						void 0;
+					}
+				}
+			}
+
 			persistAndBroadcast(session);
 			const latestDoneNode = session.graph.nodes.find((n) => n.id === targetId) ?? doneNode;
 			return {
 				node: latestDoneNode,
 				startedIds,
+				...(notifiedParentIds.length > 0 ? { notifiedParentIds } : {}),
+				graph: session.graph,
+			};
+		});
+	};
+
+	const sendToThreadOp = async (
+		sessionId: string,
+		targetId: string,
+		input: SendMessageInput,
+	): Promise<SendMessageResponse> => {
+		const session = getSession(sessionId);
+		return runExclusive(session, async () => {
+			const target = session.graph.nodes.find((n) => n.id === targetId);
+			if (!target) {
+				throw new ActionError(404, `Node ${targetId} not found`);
+			}
+			if (!target.blockId) {
+				throw new ActionError(400, `Node ${target.id} has no active terminal block`);
+			}
+			if (!rex.sendTextToBlock) {
+				throw new ActionError(501, "Rex adapter does not support sending messages to panes");
+			}
+			const sender = input.fromNodeId
+				? session.graph.nodes.find((n) => n.id === input.fromNodeId)
+				: undefined;
+			const formatted = sender
+				? `[rex-graph] Message from "${sender.title}" (${sender.id}, ${sender.agent}): ${input.message}`
+				: input.message;
+			await rex.sendTextToBlock(sessionId, target.blockId, formatted);
+			return {
+				delivered: true,
+				targetNodeIds: [target.id],
+				graph: session.graph,
+			};
+		});
+	};
+
+	const reportToParentOp = async (
+		sessionId: string,
+		childId: string,
+		message: string,
+	): Promise<SendMessageResponse> => {
+		const session = getSession(sessionId);
+		return runExclusive(session, async () => {
+			const child = session.graph.nodes.find((n) => n.id === childId);
+			if (!child) {
+				throw new ActionError(404, `Node ${childId} not found`);
+			}
+			if (!rex.sendTextToBlock) {
+				throw new ActionError(501, "Rex adapter does not support sending messages to panes");
+			}
+			const updatedChild: ThreadNode = {
+				...child,
+				note: message,
+				updatedAt: Date.now(),
+			};
+			session.graph = {
+				...session.graph,
+				nodes: session.graph.nodes.map((n) => (n.id === childId ? updatedChild : n)),
+			};
+
+			const targetNodeIds: string[] = [];
+			for (const parentId of child.dependsOn) {
+				const parent = session.graph.nodes.find((n) => n.id === parentId);
+				if (!parent || parent.blockId === null || parent.status === "done") {
+					continue;
+				}
+				const updateText = `[rex-graph] Update from child "${child.title}" (${child.id}, ${child.agent}): ${message}`;
+				try {
+					await rex.sendTextToBlock(sessionId, parent.blockId, updateText);
+					targetNodeIds.push(parent.id);
+				} catch {
+					void 0;
+				}
+			}
+			persistAndBroadcast(session);
+			return {
+				delivered: targetNodeIds.length > 0,
+				targetNodeIds,
+				graph: session.graph,
+			};
+		});
+	};
+
+	const readThreadOutputOp = async (
+		sessionId: string,
+		targetId: string,
+		lines = 80,
+	): Promise<ReadThreadOutputResponse> => {
+		const session = getSession(sessionId);
+		const target = session.graph.nodes.find((n) => n.id === targetId);
+		if (!target) {
+			throw new ActionError(404, `Node ${targetId} not found`);
+		}
+		if (!target.blockId) {
+			throw new ActionError(400, `Node ${target.id} has no active terminal block`);
+		}
+		if (!rex.captureBlockOutput) {
+			throw new ActionError(501, "Rex adapter does not support capturing pane output");
+		}
+		const output = await rex.captureBlockOutput(sessionId, target.blockId, lines);
+		return {
+			nodeId: target.id,
+			blockId: target.blockId,
+			output,
+		};
+	};
+
+	const reopenThreadOp = async (
+		sessionId: string,
+		targetId: string,
+	): Promise<NodeMutationResponse> => {
+		const session = getSession(sessionId);
+		return runExclusive(session, async () => {
+			const existing = session.graph.nodes.find((n) => n.id === targetId);
+			if (!existing) {
+				throw new ActionError(404, `Node ${targetId} not found`);
+			}
+			if (existing.status !== "done") {
+				throw new ActionError(400, `Node ${targetId} is not done`);
+			}
+			const reopenedNode: ThreadNode = {
+				...existing,
+				status: "needs_you",
+				updatedAt: Date.now(),
+			};
+			session.graph = {
+				...session.graph,
+				nodes: session.graph.nodes.map((n) => (n.id === targetId ? reopenedNode : n)),
+			};
+			persistAndBroadcast(session);
+			return {
+				node: reopenedNode,
 				graph: session.graph,
 			};
 		});
@@ -1532,8 +2076,12 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 		updateThread: updateThreadOp,
 		startThread: startThreadOp,
 		completeThread: completeThreadOp,
+		reopenThread: reopenThreadOp,
 		deleteThread: deleteThreadOp,
 		dockThread: dockThreadOp,
+		sendToThread: sendToThreadOp,
+		reportToParent: reportToParentOp,
+		readThreadOutput: readThreadOutputOp,
 		dispatchAppCommand: dispatchAppCommandOp,
 	};
 
@@ -1592,6 +2140,13 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 
 			if (method === "GET" && pathname === "/api/graph") {
 				const session = getSession(sessionId);
+				if (!session.agentsScanned && session.graph.nodes.length === 0) {
+					await runExclusive(session, async () => {
+						if (await adoptExistingSessionAgents(session)) {
+							persistAndBroadcast(session);
+						}
+					});
+				}
 				sendJson(res, 200, session.graph);
 				return;
 			}
@@ -1606,12 +2161,21 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 				});
 				res.flushHeaders();
 				res.write(`data: ${JSON.stringify(session.graph)}\n\n`);
+				res.write(`event: dev_chat\ndata: ${JSON.stringify(devChatState)}\n\n`);
+				res.write(`event: ui_version\ndata: ${JSON.stringify(currentUiVersion)}\n\n`);
 				session.sseClients.add(res);
 				const cleanup = (): void => {
 					session.sseClients.delete(res);
 				};
 				req.on("close", cleanup);
 				res.on("close", cleanup);
+				if (!session.agentsScanned && session.graph.nodes.length === 0) {
+					void runExclusive(session, async () => {
+						if (await adoptExistingSessionAgents(session)) {
+							persistAndBroadcast(session);
+						}
+					});
+				}
 				return;
 			}
 
@@ -1664,6 +2228,103 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 				return;
 			}
 
+			const attachmentMatch = /^\/api\/dev\/attachments\/([^/]+)$/.exec(pathname);
+			if (method === "GET" && attachmentMatch && attachmentMatch[1]) {
+				let fileName: string;
+				try {
+					fileName = decodeURIComponent(attachmentMatch[1]);
+				} catch {
+					sendJson(res, 400, { error: "Malformed attachment name" });
+					return;
+				}
+				if (path.basename(fileName) !== fileName || fileName.startsWith(".")) {
+					sendJson(res, 400, { error: "Invalid attachment name" });
+					return;
+				}
+				const filePath = path.join(stateDir, "dev-attachments", fileName);
+				if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+					sendJson(res, 404, { error: "Attachment not found" });
+					return;
+				}
+				const content = fs.readFileSync(filePath);
+				res.writeHead(200, {
+					...CORS_HEADERS,
+					"Content-Type": contentTypeForExtension(path.extname(fileName).toLowerCase()),
+					"Content-Length": content.byteLength,
+					"Cache-Control": "public, max-age=31536000, immutable",
+				});
+				res.end(content);
+				return;
+			}
+
+			if (method === "GET" && pathname === "/api/dev/chat") {
+				if (!isDevModeRequest(req)) {
+					sendJson(res, 403, { error: "Dev AI chat is only enabled in development mode" });
+					return;
+				}
+				sendJson(res, 200, devChatState);
+				return;
+			}
+
+			if (method === "PATCH" && pathname === "/api/dev/chat") {
+				if (!isDevModeRequest(req)) {
+					sendJson(res, 403, { error: "Dev AI chat is only enabled in development mode" });
+					return;
+				}
+				const bodyResult = await readRequestBody(req);
+				if (bodyResult.kind === "error") {
+					sendJson(res, 400, { error: bodyResult.message });
+					return;
+				}
+				if (isRecord(bodyResult.value) && typeof bodyResult.value.model === "string") {
+					const trimmedModel = bodyResult.value.model.trim();
+					devChatState = {
+						...devChatState,
+						model: trimmedModel.length > 0 ? trimmedModel : null,
+					};
+					persistAndBroadcastDevChat();
+				}
+				sendJson(res, 200, devChatState);
+				return;
+			}
+
+			if (method === "DELETE" && pathname === "/api/dev/chat") {
+				if (!isDevModeRequest(req)) {
+					sendJson(res, 403, { error: "Dev AI chat is only enabled in development mode" });
+					return;
+				}
+				activeDevChatAbort?.abort();
+				activeDevChatAbort = null;
+				devChatState = {
+					...devChatState,
+					entries: [],
+					opencodeSessionId: null,
+					error: null,
+					run: IDLE_DEV_CHAT_RUN,
+				};
+				persistAndBroadcastDevChat();
+				sendJson(res, 200, devChatState);
+				return;
+			}
+
+			if (method === "POST" && pathname === "/api/dev/chat/stop") {
+				if (!isDevModeRequest(req)) {
+					sendJson(res, 403, { error: "Dev AI chat is only enabled in development mode" });
+					return;
+				}
+				activeDevChatAbort?.abort();
+				activeDevChatAbort = null;
+				if (devChatState.run.running) {
+					devChatState = {
+						...devChatState,
+						run: IDLE_DEV_CHAT_RUN,
+					};
+					broadcastDevChat();
+				}
+				sendJson(res, 200, devChatState);
+				return;
+			}
+
 			if (method === "POST" && pathname === "/api/dev/chat") {
 				if (!isDevModeRequest(req)) {
 					sendJson(res, 403, { error: "Dev AI chat is only enabled in development mode" });
@@ -1679,30 +2340,183 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 					sendJson(res, 400, { error: parsed.message });
 					return;
 				}
+				if (devChatState.run.running) {
+					sendJson(res, 409, { error: "Dev AI is already processing a request" });
+					return;
+				}
 				const session = getSession(sessionId);
 				if (parsed.value.uiState !== undefined) {
 					session.uiState = parsed.value.uiState;
 				}
-				const response = await runDevChat({
-					backend: mcpBackend,
-					sessionId,
-					messages: parsed.value.messages,
-					...(parsed.value.model !== undefined ? { model: parsed.value.model } : {}),
-					...(parsed.value.opencodeSessionId !== undefined
-						? { opencodeSessionId: parsed.value.opencodeSessionId }
-						: {}),
-					...(parsed.value.images !== undefined ? { images: parsed.value.images } : {}),
-					stateDir,
-					...(options?.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
-					serverUrl: resolveServerUrl(),
-					traceRegistry,
-					...(options?.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
-					...(options?.claudeBin !== undefined ? { claudeBin: options.claudeBin } : {}),
-					...(options?.devChatProvider !== undefined
-						? { devChatProvider: options.devChatProvider }
-						: {}),
-				});
-				sendJson(res, 200, response);
+				const wantsStream =
+					url.searchParams.get("stream") === "1" ||
+					(getHeaderValue(req, "accept") ?? "").includes("text/event-stream");
+
+				const savedImages = persistDevChatImages(parsed.value.images, stateDir);
+				const attachments: DevChatAttachment[] = savedImages.map((item) => ({
+					name: item.name,
+					mimeType: item.mimeType,
+					url: `/api/dev/attachments/${encodeURIComponent(item.fileName)}`,
+				}));
+				const latestMessage = parsed.value.messages[parsed.value.messages.length - 1];
+				const userContent = latestMessage?.content ?? "";
+				const effectiveOpencodeSessionId =
+					parsed.value.opencodeSessionId ?? devChatState.opencodeSessionId ?? undefined;
+				const effectiveModel = parsed.value.model ?? devChatState.model ?? undefined;
+
+				const userEntry: DevChatEntry = {
+					id: nextDevChatEntryId,
+					role: "user",
+					content: userContent,
+					images: attachments,
+					createdAt: Date.now(),
+				};
+				nextDevChatEntryId += 1;
+
+				devChatState = {
+					...devChatState,
+					entries: [...devChatState.entries, userEntry],
+					model: effectiveModel ?? devChatState.model,
+					error: null,
+					run: {
+						running: true,
+						phase: "starting",
+						label: "Starting opencode…",
+						startedAt: Date.now(),
+						streamingText: "",
+						streamingTools: [],
+					},
+				};
+				persistAndBroadcastDevChat();
+
+				const abortController = new AbortController();
+				activeDevChatAbort = abortController;
+
+				if (wantsStream) {
+					res.writeHead(200, {
+						...CORS_HEADERS,
+						"Content-Type": "text/event-stream; charset=utf-8",
+						"Cache-Control": "no-cache, no-transform",
+						Connection: "keep-alive",
+					});
+					res.flushHeaders();
+				}
+
+				const sendStreamEvent = (event: DevChatStreamEvent): void => {
+					if (wantsStream && !res.writableEnded && !res.destroyed) {
+						res.write(`data: ${JSON.stringify(event)}\n\n`);
+					}
+				};
+
+				const handleDevEvent = (event: DevChatStreamEvent): void => {
+					sendStreamEvent(event);
+					if (event.kind === "status") {
+						devChatState = {
+							...devChatState,
+							run: {
+								...devChatState.run,
+								phase: event.phase,
+								label: event.label,
+							},
+						};
+						broadcastDevChat();
+					} else if (event.kind === "tool") {
+						devChatState = {
+							...devChatState,
+							run: {
+								...devChatState.run,
+								streamingTools: [...devChatState.run.streamingTools, event.trace],
+							},
+						};
+						broadcastDevChat();
+					} else if (event.kind === "text") {
+						devChatState = {
+							...devChatState,
+							run: {
+								...devChatState.run,
+								streamingText: `${devChatState.run.streamingText}${event.delta}`,
+							},
+						};
+						broadcastDevChat();
+					}
+				};
+
+				try {
+					const response = await runDevChat({
+						backend: mcpBackend,
+						sessionId,
+						messages: parsed.value.messages,
+						...(effectiveModel !== undefined ? { model: effectiveModel } : {}),
+						...(effectiveOpencodeSessionId !== undefined
+							? { opencodeSessionId: effectiveOpencodeSessionId }
+							: {}),
+						savedImagePaths: savedImages.map((item) => item.filePath),
+						stateDir,
+						projectRoot,
+						serverUrl: resolveServerUrl(),
+						traceRegistry,
+						...(options?.opencodeBin !== undefined ? { opencodeBin: options.opencodeBin } : {}),
+						...(options?.claudeBin !== undefined ? { claudeBin: options.claudeBin } : {}),
+						...(options?.devChatProvider !== undefined
+							? { devChatProvider: options.devChatProvider }
+							: {}),
+						onEvent: handleDevEvent,
+						signal: abortController.signal,
+					});
+
+					const assistantEntry: DevChatEntry = {
+						id: nextDevChatEntryId,
+						role: "assistant",
+						content: response.reply,
+						toolCalls: response.toolCalls,
+						createdAt: Date.now(),
+					};
+					nextDevChatEntryId += 1;
+
+					devChatState = {
+						...devChatState,
+						entries: [...devChatState.entries, assistantEntry],
+						provider: response.provider,
+						model: response.model ?? devChatState.model,
+						opencodeSessionId: response.opencodeSessionId ?? devChatState.opencodeSessionId,
+						error: null,
+						run: IDLE_DEV_CHAT_RUN,
+					};
+					persistAndBroadcastDevChat();
+
+					if (wantsStream) {
+						sendStreamEvent({ kind: "done", response });
+					} else {
+						sendJson(res, 200, response);
+					}
+				} catch (err) {
+					const isAbort = err instanceof Error && err.name === "AbortError";
+					const message = err instanceof Error ? err.message : String(err);
+					devChatState = {
+						...devChatState,
+						error: isAbort ? null : message,
+						run: IDLE_DEV_CHAT_RUN,
+					};
+					broadcastDevChat();
+					if (wantsStream) {
+						if (!isAbort) {
+							sendStreamEvent({ kind: "error", message });
+						}
+					} else if (!res.headersSent) {
+						sendJson(res, isAbort ? 499 : 500, { error: isAbort ? "Stopped" : message });
+					}
+				} finally {
+					if (activeDevChatAbort === abortController) {
+						activeDevChatAbort = null;
+					}
+					if (wantsStream && !res.writableEnded && !res.destroyed) {
+						res.end();
+					}
+					if (pendingBackendRestart && !devChatState.run.running) {
+						pendingBackendRestart = false;
+						void triggerBackendRestart();
+					}
+				}
 				return;
 			}
 
@@ -1727,6 +2541,7 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 							graphBlockId: parsed.value.graphBlockId,
 						},
 					};
+					await adoptExistingSessionAgents(session);
 					persistAndBroadcast(session);
 					const response: GraphResponse = { graph: session.graph };
 					sendJson(res, 200, response);
@@ -1766,7 +2581,8 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 				return;
 			}
 
-			const nodeActionMatch = /^\/api\/nodes\/([^/]+)(?:\/(start|done))?$/.exec(pathname);
+			const nodeActionMatch =
+				/^\/api\/nodes\/([^/]+)(?:\/(start|done|reopen|send|report|output))?$/.exec(pathname);
 			if (nodeActionMatch && nodeActionMatch[1]) {
 				let targetId: string;
 				try {
@@ -1823,6 +2639,53 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 					sendJson(res, 200, response);
 					return;
 				}
+
+				if (subAction === "reopen" && method === "POST") {
+					await readRequestBody(req);
+					const response = await reopenThreadOp(sessionId, targetId);
+					sendJson(res, 200, response);
+					return;
+				}
+
+				if (subAction === "send" && method === "POST") {
+					const bodyResult = await readRequestBody(req);
+					if (bodyResult.kind === "error") {
+						sendJson(res, 400, { error: bodyResult.message });
+						return;
+					}
+					const parsed = parseSendMessageInput(bodyResult.value);
+					if (parsed.kind === "error") {
+						sendJson(res, 400, { error: parsed.message });
+						return;
+					}
+					const response = await sendToThreadOp(sessionId, targetId, parsed.value);
+					sendJson(res, 200, response);
+					return;
+				}
+
+				if (subAction === "report" && method === "POST") {
+					const bodyResult = await readRequestBody(req);
+					if (bodyResult.kind === "error") {
+						sendJson(res, 400, { error: bodyResult.message });
+						return;
+					}
+					const parsed = parseSendMessageInput(bodyResult.value);
+					if (parsed.kind === "error") {
+						sendJson(res, 400, { error: parsed.message });
+						return;
+					}
+					const response = await reportToParentOp(sessionId, targetId, parsed.value.message);
+					sendJson(res, 200, response);
+					return;
+				}
+
+				if (subAction === "output" && method === "GET") {
+					const rawLines = Number(url.searchParams.get("lines") ?? "80");
+					const lines = Number.isFinite(rawLines) && rawLines > 0 ? rawLines : 80;
+					const response = await readThreadOutputOp(sessionId, targetId, lines);
+					sendJson(res, 200, response);
+					return;
+				}
 			}
 
 			if (method === "GET" && !pathname.startsWith("/api/") && pathname !== "/api") {
@@ -1845,6 +2708,239 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 		}
 	};
 
+	const runProjectBuild = (scriptPath: string, args: readonly string[]): Promise<boolean> =>
+		new Promise((resolve) => {
+			if (!fs.existsSync(scriptPath)) {
+				resolve(false);
+				return;
+			}
+			const child = spawn(process.execPath, [scriptPath, ...args], {
+				cwd: projectRoot,
+				stdio: "ignore",
+				env: process.env,
+			});
+			child.on("error", () => resolve(false));
+			child.on("close", (code) => resolve(code === 0));
+		});
+
+	const triggerBackendRestart = async (): Promise<void> => {
+		if (restarting || closed) {
+			return;
+		}
+		restarting = true;
+		const serverEntry = path.resolve(projectRoot, "dist/node/server.js");
+		try {
+			await close();
+			if (fs.existsSync(serverEntry)) {
+				const child = spawn(process.execPath, [serverEntry], {
+					cwd: projectRoot,
+					detached: true,
+					stdio: "ignore",
+					env: {
+						...process.env,
+						REX_GRAPH_PORT: String(configuredPort),
+					},
+				});
+				child.unref();
+			}
+		} finally {
+			process.exit(0);
+		}
+	};
+
+	const setupHotReloadWatchers = (): void => {
+		const watchUiDist = options?.hotReload === true || options?.watchUiDist === true;
+		if (watchUiDist && fs.existsSync(uiDistDir)) {
+			let distTimer: NodeJS.Timeout | null = null;
+			const distWatcher = fs.watch(uiDistDir, () => {
+				if (closed) {
+					return;
+				}
+				if (distTimer) {
+					clearTimeout(distTimer);
+					reloadTimers.delete(distTimer);
+				}
+				distTimer = setTimeout(() => {
+					if (distTimer) {
+						reloadTimers.delete(distTimer);
+						distTimer = null;
+					}
+					checkUiVersionAndBroadcast();
+				}, 80);
+				reloadTimers.add(distTimer);
+			});
+			distWatcher.on("error", () => undefined);
+			watchers.push(distWatcher);
+		}
+
+		if (options?.hotReload !== true) {
+			return;
+		}
+
+		const viteBin = path.resolve(projectRoot, "node_modules/vite/bin/vite.js");
+		const tscBin = path.resolve(projectRoot, "node_modules/typescript/bin/tsc");
+
+		let uiBuildRunning = false;
+		let uiBuildQueued = false;
+		let uiDebounce: NodeJS.Timeout | null = null;
+
+		const pruneStaleUiAssets = (): void => {
+			const assetsDir = path.join(uiDistDir, "assets");
+			if (!fs.existsSync(assetsDir)) {
+				return;
+			}
+			const keep = new Set<string>();
+			if (currentUiVersion.jsSrc) {
+				keep.add(path.basename(currentUiVersion.jsSrc));
+			}
+			if (currentUiVersion.cssHref) {
+				keep.add(path.basename(currentUiVersion.cssHref));
+			}
+			const cutoffMs = Date.now() - 60_000;
+			try {
+				for (const entry of fs.readdirSync(assetsDir)) {
+					if (keep.has(entry)) {
+						continue;
+					}
+					const fullPath = path.join(assetsDir, entry);
+					const stat = fs.statSync(fullPath);
+					if (stat.isFile() && stat.mtimeMs < cutoffMs) {
+						fs.unlinkSync(fullPath);
+					}
+				}
+			} catch {
+				void 0;
+			}
+		};
+
+		const runUiRebuild = async (): Promise<void> => {
+			if (closed) {
+				return;
+			}
+			if (uiBuildRunning) {
+				uiBuildQueued = true;
+				return;
+			}
+			uiBuildRunning = true;
+			try {
+				const ok = await runProjectBuild(viteBin, ["build"]);
+				if (ok) {
+					checkUiVersionAndBroadcast();
+					pruneStaleUiAssets();
+				}
+			} finally {
+				uiBuildRunning = false;
+				if (uiBuildQueued && !closed) {
+					uiBuildQueued = false;
+					void runUiRebuild();
+				}
+			}
+		};
+
+		const scheduleUiRebuild = (): void => {
+			if (closed) {
+				return;
+			}
+			if (uiDebounce) {
+				clearTimeout(uiDebounce);
+				reloadTimers.delete(uiDebounce);
+			}
+			uiDebounce = setTimeout(() => {
+				if (uiDebounce) {
+					reloadTimers.delete(uiDebounce);
+					uiDebounce = null;
+				}
+				void runUiRebuild();
+			}, 400);
+			reloadTimers.add(uiDebounce);
+		};
+
+		let nodeBuildRunning = false;
+		let nodeBuildQueued = false;
+		let nodeDebounce: NodeJS.Timeout | null = null;
+
+		const runNodeRebuild = async (): Promise<void> => {
+			if (closed) {
+				return;
+			}
+			if (nodeBuildRunning) {
+				nodeBuildQueued = true;
+				return;
+			}
+			nodeBuildRunning = true;
+			try {
+				const ok = await runProjectBuild(tscBin, ["-p", "tsconfig.node.json"]);
+				if (ok && !closed) {
+					if (devChatState.run.running) {
+						pendingBackendRestart = true;
+					} else {
+						void triggerBackendRestart();
+					}
+				}
+			} finally {
+				nodeBuildRunning = false;
+				if (nodeBuildQueued && !closed) {
+					nodeBuildQueued = false;
+					void runNodeRebuild();
+				}
+			}
+		};
+
+		const scheduleNodeRebuild = (): void => {
+			if (closed) {
+				return;
+			}
+			if (nodeDebounce) {
+				clearTimeout(nodeDebounce);
+				reloadTimers.delete(nodeDebounce);
+			}
+			nodeDebounce = setTimeout(() => {
+				if (nodeDebounce) {
+					reloadTimers.delete(nodeDebounce);
+					nodeDebounce = null;
+				}
+				void runNodeRebuild();
+			}, 350);
+			reloadTimers.add(nodeDebounce);
+		};
+
+		const srcUiDir = path.join(projectRoot, "src/ui");
+		if (fs.existsSync(srcUiDir)) {
+			const watcher = fs.watch(srcUiDir, (_eventType, filename) => {
+				if (!filename || filename.endsWith(".tmp")) {
+					return;
+				}
+				scheduleUiRebuild();
+			});
+			watcher.on("error", () => undefined);
+			watchers.push(watcher);
+		}
+
+		const indexHtmlPath = path.join(projectRoot, "index.html");
+		if (fs.existsSync(indexHtmlPath)) {
+			const watcher = fs.watch(indexHtmlPath, () => {
+				scheduleUiRebuild();
+			});
+			watcher.on("error", () => undefined);
+			watchers.push(watcher);
+		}
+
+		const srcDir = path.join(projectRoot, "src");
+		if (fs.existsSync(srcDir)) {
+			const watcher = fs.watch(srcDir, (_eventType, filename) => {
+				if (!filename || !filename.endsWith(".ts") || filename.endsWith(".test.ts")) {
+					return;
+				}
+				if (filename === "types.ts") {
+					scheduleUiRebuild();
+				}
+				scheduleNodeRebuild();
+			});
+			watcher.on("error", () => undefined);
+			watchers.push(watcher);
+		}
+	};
+
 	const start = (): Promise<number> => {
 		if (server.listening) {
 			const address = server.address();
@@ -1864,6 +2960,7 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 					reject(new Error("Failed to resolve bound server port"));
 					return;
 				}
+				setupHotReloadWatchers();
 				resolve(address.port);
 			};
 			server.once("error", onError);
@@ -1874,6 +2971,16 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 
 	const close = async (): Promise<void> => {
 		closed = true;
+		activeDevChatAbort?.abort();
+		activeDevChatAbort = null;
+		for (const timer of reloadTimers) {
+			clearTimeout(timer);
+		}
+		reloadTimers.clear();
+		for (const watcher of watchers) {
+			watcher.close();
+		}
+		watchers.length = 0;
 		for (const session of sessions.values()) {
 			session.subscription?.close();
 			session.subscription = null;
@@ -1933,7 +3040,7 @@ function isEntryScript(metaUrl: string, argv1: string | undefined): boolean {
 
 if (isEntryScript(import.meta.url, process.argv[1])) {
 	const port = Number(process.env.REX_GRAPH_PORT) || DEFAULT_PORT;
-	const instance = createGraphServer({ port });
+	const instance = createGraphServer({ port, hotReload: true });
 	void instance.start();
 	const shutdown = (): void => {
 		void instance.close().finally(() => {

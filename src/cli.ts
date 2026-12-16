@@ -84,8 +84,13 @@ const USAGE_TEXT = [
 	"  open [--split | --tab] [--session <id>] [--block <id>]   (default when no command is given)",
 	"  dev  [--split | --tab] [--session <id>] [--block <id>]   (open with Vite HMR on port 5173)",
 	"  ls [--session <id>] [--json]",
-	"  add <title> [--agent claude|codex|agy|pi|opencode] [--mode discuss|build] [--after id1,id2] [--prompt <text>] [--prompt-file <path>] [--cwd <dir>] [--worktree] [--draft] [--session <id>] [--json]",
+	"  delegate <title> [--agent claude|codex|agy|pi|opencode] [--mode build|discuss|orchestrate] [--from <parentId>] [--prompt <text>] [--prompt-file <path>] [--cwd <dir>] [--worktree] [--session <id>] [--json]",
+	"  add <title> [--agent claude|codex|agy|pi|opencode] [--mode orchestrate|discuss|build] [--after id1,id2] [--start] [--prompt <text>] [--prompt-file <path>] [--cwd <dir>] [--worktree] [--draft] [--session <id>] [--json]",
+	"  send <nodeId> <message...> [--session <id>]",
+	"  report <message...> [--node <id>] [--session <id>]",
+	"  read <nodeId> [--lines <n>] [--session <id>]",
 	"  done [<nodeId>] [--note <text>] [--session <id>]",
+	"  reopen <nodeId> [--session <id>]",
 	"  start <nodeId> [--force] [--session <id>]",
 	"  dock <nodeId> [--focus] [--session <id>]",
 	"  undock [--session <id>]",
@@ -859,6 +864,10 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 				agent: { type: "string" },
 				mode: { type: "string" },
 				after: { type: "string" },
+				from: { type: "string" },
+				node: { type: "string" },
+				lines: { type: "string" },
+				start: { type: "boolean" },
 				prompt: { type: "string" },
 				"prompt-file": { type: "string" },
 				cwd: { type: "string" },
@@ -872,6 +881,41 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 
 		const { values: flags, positionals } = parsed;
 		const command = positionals[0] ?? "open";
+
+		const resolveCallerNodeId = async (
+			explicitId: string | undefined,
+			sessionId: string,
+			fallbackToSoleHead: boolean,
+		): Promise<string | undefined> => {
+			if (explicitId && explicitId.trim().length > 0) {
+				return explicitId.trim();
+			}
+			const envNodeId = env.REX_GRAPH_NODE_ID?.trim();
+			if (envNodeId) {
+				return envNodeId;
+			}
+			const envBlockId = env.REX_BLOCK?.trim();
+			if (!envBlockId && !fallbackToSoleHead) {
+				return undefined;
+			}
+			const graphPayload = await requestJson(
+				`${baseUrl}/api/graph?session=${encodeURIComponent(sessionId)}`,
+			);
+			const graph = parseGraphResponse(graphPayload);
+			if (envBlockId) {
+				const matched = graph.nodes.find((node) => node.blockId === envBlockId);
+				if (matched) {
+					return matched.id;
+				}
+			}
+			if (fallbackToSoleHead) {
+				const roots = graph.nodes.filter((node) => node.dependsOn.length === 0);
+				if (roots.length === 1 && roots[0]) {
+					return roots[0].id;
+				}
+			}
+			return undefined;
+		};
 
 		if (flags.help || command === "help") {
 			stdout(USAGE_TEXT);
@@ -978,11 +1022,15 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 				return 0;
 			}
 
+			case "delegate":
 			case "add": {
+				const isDelegate = command === "delegate";
 				const title = positionals[1]?.trim();
 				if (!title || positionals.length > 2) {
 					throw new Error(
-						"Usage: rex-graph add <title> [--agent claude|codex|agy|pi|opencode] [--mode discuss|build] [options]",
+						isDelegate
+							? "Usage: rex-graph delegate <title> [--agent claude|codex|agy|pi|opencode] [--mode build|discuss] [--from <parentId>] [--prompt <text>] [options]"
+							: "Usage: rex-graph add <title> [--agent claude|codex|agy|pi|opencode] [--mode discuss|build] [options]",
 					);
 				}
 				let agent: CreateNodeInput["agent"];
@@ -994,7 +1042,7 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 					}
 					agent = flags.agent;
 				}
-				let mode: CreateNodeInput["mode"];
+				let mode: CreateNodeInput["mode"] = isDelegate ? "build" : undefined;
 				if (flags.mode !== undefined) {
 					if (!isThreadMode(flags.mode)) {
 						throw new Error(
@@ -1010,7 +1058,11 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 					flags["prompt-file"] !== undefined
 						? readFileSync(flags["prompt-file"], "utf8")
 						: flags.prompt;
-				const dependsOn =
+
+				const sessionId = await resolveSessionId(flags.session, env);
+				await ensureServer(baseUrl);
+
+				let dependsOn =
 					flags.after !== undefined
 						? flags.after
 								.split(",")
@@ -1018,6 +1070,28 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 								.filter((part) => part.length > 0)
 						: [];
 
+				if (isDelegate && dependsOn.length === 0) {
+					const parentId = await resolveCallerNodeId(flags.from, sessionId, true);
+					if (parentId) {
+						dependsOn = [parentId];
+					}
+				} else if (flags.from && dependsOn.length === 0) {
+					dependsOn = [flags.from.trim()];
+				}
+
+				if (isDelegate && dependsOn.length > 0) {
+					for (const parentId of dependsOn) {
+						await requestJson(
+							`${baseUrl}/api/nodes/${encodeURIComponent(parentId)}?session=${encodeURIComponent(sessionId)}`,
+							{
+								method: "PATCH",
+								body: JSON.stringify({ mode: "orchestrate" }),
+							},
+						).catch(() => undefined);
+					}
+				}
+
+				const startNow = isDelegate ? !flags.draft : Boolean(flags.start);
 				const createInput: CreateNodeInput = {
 					title,
 					...(agent !== undefined ? { agent } : {}),
@@ -1026,11 +1100,10 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 					cwd: flags.cwd ?? process.cwd(),
 					worktree: Boolean(flags.worktree),
 					autoStart: !flags.draft,
+					...(startNow ? { startNow: true } : {}),
 					dependsOn,
 				};
 
-				const sessionId = await resolveSessionId(flags.session, env);
-				await ensureServer(baseUrl);
 				const res = await requestJson(
 					`${baseUrl}/api/nodes?session=${encodeURIComponent(sessionId)}`,
 					{
@@ -1049,18 +1122,89 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 				return 0;
 			}
 
+			case "send": {
+				const targetId = positionals[1]?.trim();
+				const message = positionals.slice(2).join(" ").trim();
+				if (!targetId || !message) {
+					throw new Error("Usage: rex-graph send <nodeId> <message...> [--session <id>]");
+				}
+				const sessionId = await resolveSessionId(flags.session, env);
+				await ensureServer(baseUrl);
+				const fromNodeId = await resolveCallerNodeId(flags.from, sessionId, false);
+				await requestJson(
+					`${baseUrl}/api/nodes/${encodeURIComponent(targetId)}/send?session=${encodeURIComponent(sessionId)}`,
+					{
+						method: "POST",
+						body: JSON.stringify({
+							message,
+							...(fromNodeId && fromNodeId !== targetId ? { fromNodeId } : {}),
+						}),
+					},
+				);
+				stdout(`Sent to ${targetId}`);
+				return 0;
+			}
+
+			case "report": {
+				const message = positionals.slice(1).join(" ").trim();
+				if (!message) {
+					throw new Error("Usage: rex-graph report <message...> [--node <id>] [--session <id>]");
+				}
+				const sessionId = await resolveSessionId(flags.session, env);
+				await ensureServer(baseUrl);
+				const childId = await resolveCallerNodeId(flags.node, sessionId, false);
+				if (!childId) {
+					throw new Error(
+						"Missing child node ID for 'report'. Pass --node <id> or run inside a rex-graph pane.",
+					);
+				}
+				const res = await requestJson(
+					`${baseUrl}/api/nodes/${encodeURIComponent(childId)}/report?session=${encodeURIComponent(sessionId)}`,
+					{
+						method: "POST",
+						body: JSON.stringify({ message }),
+					},
+				);
+				const targets =
+					isRecord(res) && isStringArray(res.targetNodeIds) ? res.targetNodeIds : [];
+				if (targets.length > 0) {
+					stdout(`Reported to ${targets.join(", ")}`);
+				} else {
+					stdout(`Recorded update on ${childId} (no active parent pane to notify)`);
+				}
+				return 0;
+			}
+
+			case "read": {
+				const targetId = positionals[1]?.trim();
+				if (!targetId || positionals.length > 2) {
+					throw new Error("Usage: rex-graph read <nodeId> [--lines <n>] [--session <id>]");
+				}
+				const sessionId = await resolveSessionId(flags.session, env);
+				await ensureServer(baseUrl);
+				const rawLines = flags.lines !== undefined ? Number(flags.lines) : 80;
+				const lines = Number.isFinite(rawLines) && rawLines > 0 ? Math.floor(rawLines) : 80;
+				const res = await requestJson(
+					`${baseUrl}/api/nodes/${encodeURIComponent(targetId)}/output?session=${encodeURIComponent(sessionId)}&lines=${lines}`,
+				);
+				if (isRecord(res) && typeof res.output === "string") {
+					stdout(res.output);
+				}
+				return 0;
+			}
+
 			case "done": {
 				if (positionals.length > 2) {
 					throw new Error("Usage: rex-graph done [<nodeId>] [--note <text>] [--session <id>]");
 				}
-				const nodeId = (positionals[1] ?? env.REX_GRAPH_NODE_ID)?.trim();
+				const sessionId = await resolveSessionId(flags.session, env);
+				await ensureServer(baseUrl);
+				const nodeId = await resolveCallerNodeId(positionals[1], sessionId, false);
 				if (!nodeId) {
 					throw new Error(
 						"Missing node ID for 'done'. Pass <nodeId> or set REX_GRAPH_NODE_ID.",
 					);
 				}
-				const sessionId = await resolveSessionId(flags.session, env);
-				await ensureServer(baseUrl);
 				const doneInput: MarkDoneInput =
 					flags.note !== undefined ? { note: flags.note } : {};
 				const res = await requestJson(
@@ -1076,11 +1220,42 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 						: nodeId;
 				const startedIds =
 					isRecord(res) && isStringArray(res.startedIds) ? res.startedIds : [];
+				const notifiedParentIds =
+					isRecord(res) && isStringArray(res.notifiedParentIds) ? res.notifiedParentIds : [];
+				const details: string[] = [];
 				if (startedIds.length > 0) {
-					stdout(`Completed ${completedId} (started: ${startedIds.join(", ")})`);
+					details.push(`started: ${startedIds.join(", ")}`);
+				}
+				if (notifiedParentIds.length > 0) {
+					details.push(`notified parent: ${notifiedParentIds.join(", ")}`);
+				}
+				if (details.length > 0) {
+					stdout(`Completed ${completedId} (${details.join("; ")})`);
 				} else {
 					stdout(`Completed ${completedId}`);
 				}
+				return 0;
+			}
+
+			case "reopen": {
+				const nodeId = positionals[1]?.trim();
+				if (!nodeId || positionals.length > 2) {
+					throw new Error("Usage: rex-graph reopen <nodeId> [--session <id>]");
+				}
+				const sessionId = await resolveSessionId(flags.session, env);
+				await ensureServer(baseUrl);
+				const res = await requestJson(
+					`${baseUrl}/api/nodes/${encodeURIComponent(nodeId)}/reopen?session=${encodeURIComponent(sessionId)}`,
+					{
+						method: "POST",
+						body: "{}",
+					},
+				);
+				const reopenedId =
+					isRecord(res) && isRecord(res.node) && typeof res.node.id === "string"
+						? res.node.id
+						: nodeId;
+				stdout(`Reopened ${reopenedId}`);
 				return 0;
 			}
 

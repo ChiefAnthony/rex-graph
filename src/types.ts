@@ -3,7 +3,7 @@ export const DEFAULT_PORT = 7780;
 export const AGENT_KINDS = ["claude", "codex", "agy", "pi", "opencode"] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
 
-export const THREAD_MODES = ["discuss", "build"] as const;
+export const THREAD_MODES = ["orchestrate", "discuss", "build"] as const;
 export type ThreadMode = (typeof THREAD_MODES)[number];
 
 export const NODE_STATUSES = ["draft", "running", "needs_you", "done"] as const;
@@ -27,6 +27,7 @@ export interface ThreadNode {
 	readonly dependsOn: readonly string[];
 	readonly status: NodeStatus;
 	readonly blockId: string | null;
+	readonly external?: boolean;
 	readonly note: string;
 	readonly createdAt: number;
 	readonly updatedAt: number;
@@ -54,6 +55,7 @@ export interface CreateNodeInput {
 	readonly cwd?: string;
 	readonly worktree?: boolean;
 	readonly autoStart?: boolean;
+	readonly startNow?: boolean;
 	readonly dependsOn?: readonly string[];
 	readonly position?: NodePosition;
 }
@@ -100,7 +102,25 @@ export interface NodeMutationResponse {
 export interface MarkDoneResponse {
 	readonly node: ThreadNode;
 	readonly startedIds: readonly string[];
+	readonly notifiedParentIds?: readonly string[];
 	readonly graph: GraphState;
+}
+
+export interface SendMessageInput {
+	readonly message: string;
+	readonly fromNodeId?: string;
+}
+
+export interface SendMessageResponse {
+	readonly delivered: boolean;
+	readonly targetNodeIds: readonly string[];
+	readonly graph: GraphState;
+}
+
+export interface ReadThreadOutputResponse {
+	readonly nodeId: string;
+	readonly blockId: string;
+	readonly output: string;
 }
 
 export interface GraphResponse {
@@ -167,6 +187,51 @@ export interface DevChatImage {
 	readonly dataUrl: string;
 }
 
+export interface DevChatAttachment {
+	readonly name: string;
+	readonly mimeType: string;
+	readonly url: string;
+}
+
+export type DevChatEntry =
+	| {
+			readonly id: number;
+			readonly role: "user";
+			readonly content: string;
+			readonly images: readonly DevChatAttachment[];
+			readonly createdAt: number;
+	  }
+	| {
+			readonly id: number;
+			readonly role: "assistant";
+			readonly content: string;
+			readonly toolCalls: readonly DevChatToolTrace[];
+			readonly createdAt: number;
+	  };
+
+export interface DevChatRunState {
+	readonly running: boolean;
+	readonly phase: DevChatActivityPhase;
+	readonly label: string;
+	readonly startedAt: number | null;
+	readonly streamingText: string;
+	readonly streamingTools: readonly DevChatToolTrace[];
+}
+
+export interface DevChatState {
+	readonly entries: readonly DevChatEntry[];
+	readonly opencodeSessionId: string | null;
+	readonly model: string | null;
+	readonly provider: string | null;
+	readonly error: string | null;
+	readonly run: DevChatRunState;
+}
+
+export interface UiBundleVersion {
+	readonly jsSrc: string | null;
+	readonly cssHref: string | null;
+}
+
 export interface DevChatRequest {
 	readonly messages: readonly DevChatMessage[];
 	readonly uiState?: UiClientState;
@@ -189,6 +254,15 @@ export interface DevModelsResponse {
 	readonly defaultModel: string;
 }
 
+export type DevChatActivityPhase = "starting" | "thinking" | "working" | "tool" | "generating";
+
+export type DevChatStreamEvent =
+	| { readonly kind: "status"; readonly phase: DevChatActivityPhase; readonly label: string }
+	| { readonly kind: "text"; readonly delta: string }
+	| { readonly kind: "tool"; readonly trace: DevChatToolTrace }
+	| { readonly kind: "done"; readonly response: DevChatResponse }
+	| { readonly kind: "error"; readonly message: string };
+
 export function isAppCommandAction(value: unknown): value is AppCommandAction {
 	return (
 		typeof value === "string" &&
@@ -197,7 +271,7 @@ export function isAppCommandAction(value: unknown): value is AppCommandAction {
 }
 
 export type CardHeaderKind = "HEAD" | "THREAD" | "DRAFT";
-export type PillTone = "muted" | "blue" | "amber" | "green";
+export type PillTone = "muted" | "blue" | "purple" | "amber" | "green";
 export type EdgeTone = "done" | "needs_you" | "active" | "pending";
 
 export interface DerivedNodeView {
@@ -379,8 +453,16 @@ export function deriveGraphViews(nodes: readonly ThreadNode[]): Map<string, Deri
 				pillLabel = depsReady ? "Draft" : `Waiting ${doneDeps}/${totalDeps}`;
 				break;
 			case "running":
-				pillTone = "blue";
-				pillLabel = node.mode === "discuss" ? "Discussing" : "Building";
+				if (node.mode === "orchestrate") {
+					pillTone = "purple";
+					pillLabel = "Orchestrating";
+				} else if (node.mode === "build") {
+					pillTone = "blue";
+					pillLabel = "Building";
+				} else {
+					pillTone = "blue";
+					pillLabel = "Discussing";
+				}
 				break;
 			case "needs_you":
 				pillTone = "amber";

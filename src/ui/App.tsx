@@ -43,6 +43,7 @@ import {
 	type AppCommandResult,
 	type CreateNodeInput,
 	type DerivedNodeView,
+	type DevChatState,
 	type DockInput,
 	type EdgeTone,
 	type GraphState,
@@ -51,15 +52,20 @@ import {
 	type RegisterViewInput,
 	type ThreadMode,
 	type ThreadNode,
+	type UiBundleVersion,
 	type UiClientState,
 	type UiPanelSummary,
 	type UiStatusFilter,
 	type UpdateNodeInput,
 } from "../types.js";
-import { DevChatPanel } from "./DevChatPanel.js";
+import { DevChatPanel, INITIAL_DEV_CHAT_STATE, parseDevChatState } from "./DevChatPanel.js";
 import {
+	CARD_HEIGHT,
+	CARD_WIDTH,
 	computeDagrePositions,
 	computeFilterCounts,
+	computeViewportLayoutMetrics,
+	findDropTargetNode,
 	listRootNodes,
 	matchesRootFilter,
 	matchesStatusFilter,
@@ -68,15 +74,19 @@ import {
 	parseMutationNodeId,
 	readUrlContext,
 	resolveNodePositions,
+	type DropTargetMatch,
 	type StatusFilter,
+	type ViewportLayoutMetrics,
 } from "./layout.js";
 
 type ThreadFlowNodeData = {
 	readonly node: ThreadNode;
 	readonly view: DerivedNodeView;
 	readonly isDocked: boolean;
+	readonly dropState: "reparent" | "add" | "invalid" | null;
 	readonly onQuickStart: (nodeId: string) => void;
 	readonly onQuickDone: (nodeId: string) => void;
+	readonly onQuickReopen: (nodeId: string) => void;
 	readonly onQuickEdit: (nodeId: string) => void;
 	readonly onQuickAddChild: (nodeId: string) => void;
 };
@@ -116,6 +126,45 @@ interface AppCommandRuntime {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseUiBundleVersion(value: unknown): UiBundleVersion | null {
+	if (!isRecord(value)) {
+		return null;
+	}
+	const jsSrc = typeof value.jsSrc === "string" && value.jsSrc.length > 0 ? value.jsSrc : null;
+	const cssHref =
+		typeof value.cssHref === "string" && value.cssHref.length > 0 ? value.cssHref : null;
+	return { jsSrc, cssHref };
+}
+
+function readDocumentBundleVersion(): UiBundleVersion {
+	const scriptEl = document.querySelector<HTMLScriptElement>(
+		'script[type="module"][src^="/assets/"]',
+	);
+	const linkEl = document.querySelector<HTMLLinkElement>('link[rel="stylesheet"][href^="/assets/"]');
+	return {
+		jsSrc: scriptEl?.getAttribute("src") ?? null,
+		cssHref: linkEl?.getAttribute("href") ?? null,
+	};
+}
+
+function hotSwapStylesheet(nextHref: string): void {
+	const existing = Array.from(
+		document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="/assets/"]'),
+	);
+	if (existing.some((link) => link.getAttribute("href") === nextHref)) {
+		return;
+	}
+	const fresh = document.createElement("link");
+	fresh.rel = "stylesheet";
+	fresh.href = nextHref;
+	fresh.onload = () => {
+		for (const oldLink of existing) {
+			oldLink.remove();
+		}
+	};
+	document.head.appendChild(fresh);
 }
 
 function isUiStatusFilter(value: unknown): value is UiStatusFilter {
@@ -306,7 +355,17 @@ function edgeStyleForTone(tone: EdgeTone, selected: boolean): CSSProperties {
 }
 
 function ThreadCardNode({ data, selected }: NodeProps<ThreadFlowNode>) {
-	const { node, view, isDocked, onQuickStart, onQuickDone, onQuickEdit, onQuickAddChild } = data;
+	const {
+		node,
+		view,
+		isDocked,
+		dropState,
+		onQuickStart,
+		onQuickDone,
+		onQuickReopen,
+		onQuickEdit,
+		onQuickAddChild,
+	} = data;
 	const showUnblocks = node.status === "needs_you" && view.unblocksCount > 0;
 
 	const stopAndRun = (event: ReactMouseEvent<HTMLButtonElement>, fn: () => void) => {
@@ -319,12 +378,24 @@ function ThreadCardNode({ data, selected }: NodeProps<ThreadFlowNode>) {
 			className={[
 				"thread-card",
 				`status-${node.status}`,
+				`mode-${node.mode}`,
 				selected ? "is-selected" : "",
 				isDocked ? "is-docked" : "",
+				dropState === "reparent" || dropState === "add" ? "is-drop-target" : "",
+				dropState === "invalid" ? "is-drop-invalid" : "",
 			]
 				.filter(Boolean)
 				.join(" ")}
 		>
+			{dropState && (
+				<div className={`card-drop-badge ${dropState === "invalid" ? "is-invalid" : ""}`}>
+					{dropState === "invalid"
+						? "Cannot create cycle"
+						: dropState === "add"
+							? "Drop to add parent"
+							: "Drop to place under"}
+				</div>
+			)}
 			<Handle type="target" position={Position.Top} className="thread-handle" />
 
 			<div className="card-row-header">
@@ -350,27 +421,38 @@ function ThreadCardNode({ data, selected }: NodeProps<ThreadFlowNode>) {
 				{showUnblocks ? (
 					<span className="unblocks-label">unblocks {view.unblocksCount}</span>
 				) : (
-					<div className="card-quick-actions nodrag nopan">
-						{node.status === "draft" && (
+					<div
+						className={`card-quick-actions nodrag nopan ${node.blockId === null && node.status !== "done" ? "is-visible" : ""}`}
+					>
+						{node.blockId === null && node.status !== "done" && (
 							<>
 								<button
 									type="button"
 									className="btn-quick btn-quick-primary"
 									onClick={(event) => stopAndRun(event, () => onQuickStart(node.id))}
 								>
-									Start
+									Launch
 								</button>
+								{node.status === "draft" && (
+									<button
+										type="button"
+										className="btn-quick"
+										onClick={(event) => stopAndRun(event, () => onQuickEdit(node.id))}
+									>
+										Edit
+									</button>
+								)}
+							</>
+						)}
+						{node.blockId !== null && (node.status === "running" || node.status === "needs_you") && (
+							<>
 								<button
 									type="button"
 									className="btn-quick"
 									onClick={(event) => stopAndRun(event, () => onQuickEdit(node.id))}
 								>
-									Edit
+									Info
 								</button>
-							</>
-						)}
-						{(node.status === "running" || node.status === "needs_you") && (
-							<>
 								<button
 									type="button"
 									className="btn-quick btn-quick-done"
@@ -388,13 +470,29 @@ function ThreadCardNode({ data, selected }: NodeProps<ThreadFlowNode>) {
 							</>
 						)}
 						{node.status === "done" && (
-							<button
-								type="button"
-								className="btn-quick"
-								onClick={(event) => stopAndRun(event, () => onQuickAddChild(node.id))}
-							>
-								+ Child
-							</button>
+							<>
+								<button
+									type="button"
+									className="btn-quick"
+									onClick={(event) => stopAndRun(event, () => onQuickEdit(node.id))}
+								>
+									Info
+								</button>
+								<button
+									type="button"
+									className="btn-quick"
+									onClick={(event) => stopAndRun(event, () => onQuickReopen(node.id))}
+								>
+									Undo Done
+								</button>
+								<button
+									type="button"
+									className="btn-quick"
+									onClick={(event) => stopAndRun(event, () => onQuickAddChild(node.id))}
+								>
+									+ Child
+								</button>
+							</>
 						)}
 					</div>
 				)}
@@ -726,7 +824,7 @@ function DraftEditorDrawer({
 					disabled={busy || title.trim().length === 0}
 					onClick={() => void onStart(node.id, buildPatch())}
 				>
-					Start Now
+					Launch Pane
 				</button>
 				<button
 					type="submit"
@@ -765,7 +863,12 @@ interface LiveInspectorProps {
 	readonly onClose: () => void;
 	readonly onFocusTerminal: (nodeId: string) => Promise<void>;
 	readonly onMarkDone: (nodeId: string, note: string) => Promise<void>;
+	readonly onReopen: (nodeId: string) => Promise<void>;
 	readonly onSaveNote: (nodeId: string, note: string) => Promise<void>;
+	readonly onChangeMode: (nodeId: string, mode: ThreadMode) => Promise<void>;
+	readonly onSendMessage: (nodeId: string, message: string) => Promise<boolean>;
+	readonly onRemoveDependency: (sourceId: string, targetId: string) => Promise<void>;
+	readonly onMakeRoot: (nodeId: string) => Promise<void>;
 	readonly onAddChild: (nodeId: string) => void;
 	readonly onDelete: (nodeId: string) => Promise<void>;
 }
@@ -779,11 +882,18 @@ function LiveInspectorDrawer({
 	onClose,
 	onFocusTerminal,
 	onMarkDone,
+	onReopen,
 	onSaveNote,
+	onChangeMode,
+	onSendMessage,
+	onRemoveDependency,
+	onMakeRoot,
 	onAddChild,
 	onDelete,
 }: LiveInspectorProps) {
 	const [note, setNote] = useState(node.note);
+	const [messageText, setMessageText] = useState("");
+	const [sendingMsg, setSendingMsg] = useState(false);
 
 	useEffect(() => {
 		setNote(node.note);
@@ -808,9 +918,7 @@ function LiveInspectorDrawer({
 				<h2 className="drawer-node-title">{node.title}</h2>
 
 				<div className="drawer-meta-bar">
-					<span className="meta-tag">
-						{node.mode} · {node.agent}
-					</span>
+					<span className="meta-tag">{node.agent}</span>
 					{node.worktree && (
 						<span className="meta-tag">{node.worktreeBranch ? `wt:${node.worktreeBranch}` : "worktree"}</span>
 					)}
@@ -818,6 +926,31 @@ function LiveInspectorDrawer({
 					{view.unblocksCount > 0 && (
 						<span className="unblocks-label">unblocks {view.unblocksCount}</span>
 					)}
+				</div>
+
+				<div className="field-group">
+					<label className="field-label" htmlFor="inspector-mode">
+						Mode
+					</label>
+					<div className="mode-toggle-row" id="inspector-mode" role="radiogroup" aria-label="Thread mode">
+						{THREAD_MODES.map((modeOption) => (
+							<button
+								key={modeOption}
+								type="button"
+								role="radio"
+								aria-checked={node.mode === modeOption}
+								className={`mode-toggle-btn ${node.mode === modeOption ? `is-active mode-${modeOption}` : ""}`}
+								disabled={busy}
+								onClick={() => {
+									if (node.mode !== modeOption) {
+										void onChangeMode(node.id, modeOption);
+									}
+								}}
+							>
+								{modeOption}
+							</button>
+						))}
+					</div>
 				</div>
 
 				<div className="field-group">
@@ -836,18 +969,89 @@ function LiveInspectorDrawer({
 
 				{node.dependsOn.length > 0 && (
 					<div className="field-group">
-						<span className="field-label">
-							Dependencies ({view.doneDeps}/{view.totalDeps} done)
-						</span>
+						<div className="field-label-row">
+							<span className="field-label">
+								Dependencies ({view.doneDeps}/{view.totalDeps} done)
+							</span>
+							<button
+								type="button"
+								className="btn-inline-link"
+								disabled={busy}
+								onClick={() => void onMakeRoot(node.id)}
+							>
+								Make root
+							</button>
+						</div>
 						<div className="dep-chips">
 							{node.dependsOn.map((depId) => {
 								const depNode = nodeById.get(depId);
 								return (
 									<span key={depId} className="dep-chip">
 										<span className="dep-chip-title">{depNode?.title ?? depId}</span>
+										<button
+											type="button"
+											className="dep-chip-remove"
+											disabled={busy}
+											aria-label={`Detach from ${depNode?.title ?? depId}`}
+											onClick={() => void onRemoveDependency(depId, node.id)}
+										>
+											×
+										</button>
 									</span>
 								);
 							})}
+						</div>
+					</div>
+				)}
+
+				{node.blockId !== null && (
+					<div className="field-group">
+						<label className="field-label" htmlFor="inspector-send">
+							Send message to agent
+						</label>
+						<div className="inspector-send-row">
+							<input
+								id="inspector-send"
+								className="field-input"
+								type="text"
+								value={messageText}
+								disabled={busy || sendingMsg}
+								onChange={(event) => setMessageText(event.target.value)}
+								onKeyDown={(event) => {
+									if (event.key === "Enter" && messageText.trim().length > 0 && !sendingMsg) {
+										event.preventDefault();
+										const text = messageText.trim();
+										setSendingMsg(true);
+										void onSendMessage(node.id, text).then((ok) => {
+											if (ok) {
+												setMessageText("");
+											}
+											setSendingMsg(false);
+										});
+									}
+								}}
+								placeholder="Steer or send follow-up instructions..."
+							/>
+							<button
+								type="button"
+								className="btn-action btn-primary"
+								disabled={busy || sendingMsg || messageText.trim().length === 0}
+								onClick={() => {
+									const text = messageText.trim();
+									if (!text) {
+										return;
+									}
+									setSendingMsg(true);
+									void onSendMessage(node.id, text).then((ok) => {
+										if (ok) {
+											setMessageText("");
+										}
+										setSendingMsg(false);
+									});
+								}}
+							>
+								Send
+							</button>
 						</div>
 					</div>
 				)}
@@ -888,7 +1092,7 @@ function LiveInspectorDrawer({
 						Focus Terminal
 					</button>
 				)}
-				{node.status !== "done" && (
+				{node.status !== "done" ? (
 					<button
 						type="button"
 						className="btn-action btn-success"
@@ -896,6 +1100,15 @@ function LiveInspectorDrawer({
 						onClick={() => void onMarkDone(node.id, note)}
 					>
 						Mark Done
+					</button>
+				) : (
+					<button
+						type="button"
+						className="btn-action"
+						disabled={busy}
+						onClick={() => void onReopen(node.id)}
+					>
+						Undo Done
 					</button>
 				)}
 				<button
@@ -985,7 +1198,7 @@ function ComposerDrawer({
 
 	const handleSubmit = async (event: FormEvent) => {
 		event.preventDefault();
-		await submitWithMode(depsReady);
+		await submitWithMode(true);
 	};
 
 	return (
@@ -1159,18 +1372,16 @@ function ComposerDrawer({
 			</div>
 
 			<div className="drawer-footer">
-				{depsReady && (
-					<button
-						type="submit"
-						className="btn-action btn-primary"
-						disabled={busy || title.trim().length === 0}
-					>
-						Create & Start
-					</button>
-				)}
+				<button
+					type="submit"
+					className="btn-action btn-primary"
+					disabled={busy || title.trim().length === 0}
+				>
+					Create &amp; Launch
+				</button>
 				<button
 					type="button"
-					className={`btn-action ${!depsReady ? "btn-primary" : ""}`}
+					className="btn-action"
 					disabled={busy || title.trim().length === 0}
 					onClick={() => void submitWithMode(false)}
 				>
@@ -1205,12 +1416,102 @@ function GraphWorkspace() {
 	const [positionOverrides, setPositionOverrides] = useState<ReadonlyMap<string, NodePosition>>(
 		new Map(),
 	);
+	const [measuredDimensions, setMeasuredDimensions] = useState<
+		ReadonlyMap<string, { readonly width: number; readonly height: number }>
+	>(new Map());
+	const [dropTarget, setDropTarget] = useState<
+		(DropTargetMatch & { readonly mode: "reparent" | "add" }) | null
+	>(null);
 	const [busy, setBusy] = useState(false);
 	const [toast, setToast] = useState<ToastState | null>(null);
+	const [devChatState, setDevChatState] = useState<DevChatState>(INITIAL_DEV_CHAT_STATE);
+	const [viewportMetrics, setViewportMetrics] = useState<ViewportLayoutMetrics>(() =>
+		computeViewportLayoutMetrics(window.innerWidth, window.innerHeight, window.devicePixelRatio),
+	);
 
 	const lastFittedCountRef = useRef(0);
 	const toastCounterRef = useRef(0);
 	const commandRuntimeRef = useRef<AppCommandRuntime | null>(null);
+	const activeCssHrefRef = useRef<string | null>(null);
+	const canvasStageRef = useRef<HTMLElement | null>(null);
+	const lastCanvasSizeRef = useRef<{ width: number; height: number } | null>(null);
+	const fitMaxZoomRef = useRef(viewportMetrics.fitMaxZoom);
+	const nodeCountRef = useRef(0);
+
+	useEffect(() => {
+		fitMaxZoomRef.current = viewportMetrics.fitMaxZoom;
+		document.documentElement.style.setProperty("--ui-scale", String(viewportMetrics.uiScale));
+		document.documentElement.dataset.layout = viewportMetrics.layoutMode;
+	}, [viewportMetrics]);
+
+	useEffect(() => {
+		nodeCountRef.current = graph.nodes.length;
+	}, [graph.nodes.length]);
+
+	useEffect(() => {
+		const refreshMetrics = () => {
+			const next = computeViewportLayoutMetrics(
+				window.innerWidth,
+				window.innerHeight,
+				window.devicePixelRatio,
+			);
+			setViewportMetrics((prev) =>
+				prev.uiScale === next.uiScale &&
+				prev.layoutMode === next.layoutMode &&
+				prev.fitMaxZoom === next.fitMaxZoom
+					? prev
+					: next,
+			);
+		};
+
+		refreshMetrics();
+		window.addEventListener("resize", refreshMetrics);
+
+		let fitTimer: number | null = null;
+		const stageEl = canvasStageRef.current;
+		let observer: ResizeObserver | null = null;
+		if (stageEl && typeof ResizeObserver !== "undefined") {
+			observer = new ResizeObserver((entries) => {
+				refreshMetrics();
+				const entry = entries[0];
+				if (!entry) {
+					return;
+				}
+				const nextWidth = Math.round(entry.contentRect.width);
+				const nextHeight = Math.round(entry.contentRect.height);
+				const prevSize = lastCanvasSizeRef.current;
+				lastCanvasSizeRef.current = { width: nextWidth, height: nextHeight };
+				if (!prevSize) {
+					return;
+				}
+				if (
+					Math.abs(prevSize.width - nextWidth) <= 2 &&
+					Math.abs(prevSize.height - nextHeight) <= 2
+				) {
+					return;
+				}
+				if (nodeCountRef.current === 0) {
+					return;
+				}
+				if (fitTimer !== null) {
+					window.clearTimeout(fitTimer);
+				}
+				fitTimer = window.setTimeout(() => {
+					fitTimer = null;
+					void fitView({ padding: 0.16, maxZoom: fitMaxZoomRef.current, duration: 150 });
+				}, 120);
+			});
+			observer.observe(stageEl);
+		}
+
+		return () => {
+			window.removeEventListener("resize", refreshMetrics);
+			observer?.disconnect();
+			if (fitTimer !== null) {
+				window.clearTimeout(fitTimer);
+			}
+		};
+	}, [fitView]);
 
 	const currentUiState = useMemo<UiClientState>(
 		() => ({
@@ -1269,7 +1570,8 @@ function GraphWorkspace() {
 			fallbackError: string,
 		): Promise<{ ok: boolean; raw: unknown }> => {
 			try {
-				const response = await fetch(`${path}?${apiQuery}`, {
+				const sep = path.includes("?") ? "&" : "?";
+				const response = await fetch(`${path}${sep}${apiQuery}`, {
 					...init,
 					headers: {
 						"Content-Type": "application/json",
@@ -1333,14 +1635,23 @@ function GraphWorkspace() {
 
 		const loadInitial = async () => {
 			try {
-				const res = await fetch(`/api/graph?${apiQuery}`);
-				if (!res.ok || cancelled) {
-					return;
+				const [graphRes, chatRes] = await Promise.all([
+					fetch(`/api/graph?${apiQuery}`),
+					fetch("/api/dev/chat"),
+				]);
+				if (graphRes.ok && !cancelled) {
+					const json: unknown = await graphRes.json();
+					const parsed = parseGraphState(json);
+					if (parsed && !cancelled) {
+						applyIncomingGraph(parsed);
+					}
 				}
-				const json: unknown = await res.json();
-				const parsed = parseGraphState(json);
-				if (parsed && !cancelled) {
-					applyIncomingGraph(parsed);
+				if (chatRes.ok && !cancelled) {
+					const chatJson: unknown = await chatRes.json();
+					const parsedChat = parseDevChatState(chatJson);
+					if (parsedChat && !cancelled) {
+						setDevChatState(parsedChat);
+					}
 				}
 			} catch {
 				return;
@@ -1569,10 +1880,53 @@ function GraphWorkspace() {
 			});
 		};
 
+		const handleDevChat = (event: MessageEvent) => {
+			if (cancelled || typeof event.data !== "string") {
+				return;
+			}
+			try {
+				const parsedJson: unknown = JSON.parse(event.data);
+				const parsedChat = parseDevChatState(parsedJson);
+				if (parsedChat && !cancelled) {
+					setDevChatState(parsedChat);
+				}
+			} catch {
+				return;
+			}
+		};
+
+		const handleUiVersion = (event: MessageEvent) => {
+			if (cancelled || import.meta.hot || typeof event.data !== "string") {
+				return;
+			}
+			let parsedJson: unknown;
+			try {
+				parsedJson = JSON.parse(event.data);
+			} catch {
+				return;
+			}
+			const incoming = parseUiBundleVersion(parsedJson);
+			if (!incoming) {
+				return;
+			}
+			const docVersion = readDocumentBundleVersion();
+			const activeCssHref = activeCssHrefRef.current ?? docVersion.cssHref;
+			if (incoming.jsSrc && docVersion.jsSrc && incoming.jsSrc !== docVersion.jsSrc) {
+				window.location.reload();
+				return;
+			}
+			if (incoming.cssHref && activeCssHref && incoming.cssHref !== activeCssHref) {
+				activeCssHrefRef.current = incoming.cssHref;
+				hotSwapStylesheet(incoming.cssHref);
+			}
+		};
+
 		source.onmessage = handleEvent;
 		source.addEventListener("graph", handleEvent);
 		source.addEventListener("state", handleEvent);
 		source.addEventListener("app_command", handleAppCommand);
+		source.addEventListener("dev_chat", handleDevChat);
+		source.addEventListener("ui_version", handleUiVersion);
 
 		return () => {
 			cancelled = true;
@@ -1588,7 +1942,7 @@ function GraphWorkspace() {
 		if (graph.nodes.length > lastFittedCountRef.current) {
 			lastFittedCountRef.current = graph.nodes.length;
 			const timer = window.setTimeout(() => {
-				void fitView({ padding: 0.2, maxZoom: 1.05, duration: 180 });
+				void fitView({ padding: 0.18, maxZoom: fitMaxZoomRef.current, duration: 180 });
 			}, 40);
 			return () => window.clearTimeout(timer);
 		}
@@ -1651,12 +2005,16 @@ function GraphWorkspace() {
 	const handleQuickStart = useCallback(
 		(nodeId: string) => {
 			void requestJson(
-				`/api/nodes/${encodeURIComponent(nodeId)}/start`,
+				`/api/nodes/${encodeURIComponent(nodeId)}/start?force=1`,
 				{ method: "POST", body: JSON.stringify({}) },
-				"Failed to start thread",
-			);
+				"Failed to launch thread pane",
+			).then((res) => {
+				if (res.ok) {
+					void dockNode(nodeId, true);
+				}
+			});
 		},
-		[requestJson],
+		[dockNode, requestJson],
 	);
 
 	const handleQuickDone = useCallback(
@@ -1666,6 +2024,17 @@ function GraphWorkspace() {
 				`/api/nodes/${encodeURIComponent(nodeId)}/done`,
 				{ method: "POST", body: JSON.stringify(payload) },
 				"Failed to mark thread done",
+			);
+		},
+		[requestJson],
+	);
+
+	const handleQuickReopen = useCallback(
+		(nodeId: string) => {
+			void requestJson(
+				`/api/nodes/${encodeURIComponent(nodeId)}/reopen`,
+				{ method: "POST", body: JSON.stringify({}) },
+				"Failed to undo done flag",
 			);
 		},
 		[requestJson],
@@ -1706,17 +2075,32 @@ function GraphWorkspace() {
 			if (!view) {
 				continue;
 			}
+			const dropState =
+				dropTarget && dropTarget.nodeId === node.id
+					? dropTarget.valid
+						? dropTarget.mode
+						: "invalid"
+					: null;
+			const measured = measuredDimensions.get(node.id) ?? {
+				width: CARD_WIDTH,
+				height: CARD_HEIGHT,
+			};
 			list.push({
 				id: node.id,
 				type: "threadCard",
 				position: resolvedPositions.get(node.id) ?? { x: 0, y: 0 },
+				initialWidth: CARD_WIDTH,
+				initialHeight: CARD_HEIGHT,
+				measured,
 				selected: inspectedNodeId === node.id,
 				data: {
 					node,
 					view,
 					isDocked: graph.view.dockedNodeId === node.id,
+					dropState,
 					onQuickStart: handleQuickStart,
 					onQuickDone: handleQuickDone,
+					onQuickReopen: handleQuickReopen,
 					onQuickEdit: handleQuickEdit,
 					onQuickAddChild: handleQuickAddChild,
 				},
@@ -1725,12 +2109,15 @@ function GraphWorkspace() {
 		return list;
 	}, [
 		derivedViews,
+		dropTarget,
 		graph.view.dockedNodeId,
 		handleQuickAddChild,
 		handleQuickDone,
 		handleQuickEdit,
+		handleQuickReopen,
 		handleQuickStart,
 		inspectedNodeId,
+		measuredDimensions,
 		resolvedPositions,
 		visibleNodes,
 	]);
@@ -1765,11 +2152,23 @@ function GraphWorkspace() {
 
 	const handleNodesChange = useCallback((changes: NodeChange<ThreadFlowNode>[]) => {
 		const posUpdates: Array<{ id: string; pos: NodePosition }> = [];
+		const dimUpdates: Array<{ id: string; width: number; height: number }> = [];
 		for (const change of changes) {
 			if (change.type === "position" && change.position) {
 				posUpdates.push({
 					id: change.id,
 					pos: { x: change.position.x, y: change.position.y },
+				});
+			} else if (
+				change.type === "dimensions" &&
+				change.dimensions &&
+				change.dimensions.width > 0 &&
+				change.dimensions.height > 0
+			) {
+				dimUpdates.push({
+					id: change.id,
+					width: change.dimensions.width,
+					height: change.dimensions.height,
 				});
 			}
 		}
@@ -1780,6 +2179,24 @@ function GraphWorkspace() {
 					next.set(item.id, item.pos);
 				}
 				return next;
+			});
+		}
+		if (dimUpdates.length > 0) {
+			setMeasuredDimensions((prev) => {
+				let changed = false;
+				const next = new Map(prev);
+				for (const item of dimUpdates) {
+					const existing = prev.get(item.id);
+					if (
+						!existing ||
+						Math.abs(existing.width - item.width) > 0.5 ||
+						Math.abs(existing.height - item.height) > 0.5
+					) {
+						next.set(item.id, { width: item.width, height: item.height });
+						changed = true;
+					}
+				}
+				return changed ? next : prev;
 			});
 		}
 	}, []);
@@ -1806,8 +2223,123 @@ function GraphWorkspace() {
 		});
 	}, []);
 
+	const persistLayoutForNodes = useCallback(
+		async (nodesToLayout: readonly ThreadNode[]) => {
+			if (nodesToLayout.length === 0) {
+				return;
+			}
+			const fresh = computeDagrePositions(nodesToLayout);
+			setPositionOverrides(fresh);
+			window.requestAnimationFrame(() => {
+				void fitView({ padding: 0.18, maxZoom: fitMaxZoomRef.current, duration: 220 });
+			});
+			await Promise.all(
+				nodesToLayout.map((node) => {
+					const nextPos = fresh.get(node.id);
+					if (!nextPos) {
+						return Promise.resolve();
+					}
+					const patch: UpdateNodeInput = { position: nextPos };
+					return requestJson(
+						`/api/nodes/${encodeURIComponent(node.id)}`,
+						{ method: "PATCH", body: JSON.stringify(patch) },
+						"Failed to persist layout",
+					);
+				}),
+			);
+		},
+		[fitView, requestJson],
+	);
+
+	const handleNodeDrag = useCallback(
+		(event: MouseEvent | TouchEvent, dragged: ThreadFlowNode) => {
+			const match = findDropTargetNode(
+				dragged.id,
+				dragged.position,
+				visibleNodes,
+				graph.nodes,
+				resolvedPositions,
+			);
+			if (!match) {
+				setDropTarget((prev) => (prev === null ? prev : null));
+				return;
+			}
+			const mode: "reparent" | "add" = "shiftKey" in event && event.shiftKey ? "add" : "reparent";
+			setDropTarget((prev) =>
+				prev && prev.nodeId === match.nodeId && prev.valid === match.valid && prev.mode === mode
+					? prev
+					: { ...match, mode },
+			);
+		},
+		[graph.nodes, resolvedPositions, visibleNodes],
+	);
+
 	const handleNodeDragStop = useCallback(
-		(_event: MouseEvent | TouchEvent, dragged: ThreadFlowNode) => {
+		(event: MouseEvent | TouchEvent, dragged: ThreadFlowNode) => {
+			const match = findDropTargetNode(
+				dragged.id,
+				dragged.position,
+				visibleNodes,
+				graph.nodes,
+				resolvedPositions,
+			);
+			setDropTarget(null);
+
+			if (match) {
+				if (!match.valid) {
+					setPositionOverrides((prev) => {
+						const next = new Map(prev);
+						next.delete(dragged.id);
+						return next;
+					});
+					showToast("Cannot attach a thread under its own descendant", "error");
+					return;
+				}
+				const draggedNode = graph.nodes.find((item) => item.id === dragged.id);
+				const parentNode = graph.nodes.find((item) => item.id === match.nodeId);
+				if (draggedNode && parentNode) {
+					const addParent = "shiftKey" in event && event.shiftKey;
+					const nextDependsOn = addParent
+						? [...new Set([...draggedNode.dependsOn, parentNode.id])]
+						: [parentNode.id];
+					const unchanged =
+						nextDependsOn.length === draggedNode.dependsOn.length &&
+						nextDependsOn.every((depId, idx) => draggedNode.dependsOn[idx] === depId);
+					if (unchanged) {
+						setPositionOverrides((prev) => {
+							const next = new Map(prev);
+							next.delete(dragged.id);
+							return next;
+						});
+						return;
+					}
+					const patch: UpdateNodeInput = { dependsOn: nextDependsOn };
+					void requestJson(
+						`/api/nodes/${encodeURIComponent(draggedNode.id)}`,
+						{ method: "PATCH", body: JSON.stringify(patch) },
+						"Failed to reorganize thread",
+					).then(async ({ ok, raw }) => {
+						if (!ok) {
+							return;
+						}
+						const updatedGraph = parseGraphState(raw);
+						const nodesForLayout = updatedGraph
+							? updatedGraph.nodes
+							: graph.nodes.map((item) =>
+									item.id === draggedNode.id ? { ...item, dependsOn: nextDependsOn } : item,
+								);
+						await persistLayoutForNodes(nodesForLayout);
+						showToast(
+							addParent
+								? `Linked "${draggedNode.title}" under "${parentNode.title}"`
+								: `Moved "${draggedNode.title}" under "${parentNode.title}"`,
+							"info",
+						);
+					});
+					return;
+				}
+			}
+
 			const rounded: NodePosition = {
 				x: Math.round(dragged.position.x),
 				y: Math.round(dragged.position.y),
@@ -1824,16 +2356,42 @@ function GraphWorkspace() {
 				"Failed to save node position",
 			);
 		},
-		[requestJson],
+		[graph.nodes, persistLayoutForNodes, requestJson, resolvedPositions, showToast, visibleNodes],
+	);
+
+	const handleMakeRoot = useCallback(
+		async (nodeId: string) => {
+			const target = graph.nodes.find((item) => item.id === nodeId);
+			if (!target || target.dependsOn.length === 0) {
+				return;
+			}
+			const { ok, raw } = await requestJson(
+				`/api/nodes/${encodeURIComponent(nodeId)}`,
+				{ method: "PATCH", body: JSON.stringify({ dependsOn: [] } satisfies UpdateNodeInput) },
+				"Failed to make thread root",
+			);
+			if (ok) {
+				const updatedGraph = parseGraphState(raw);
+				if (updatedGraph) {
+					await persistLayoutForNodes(updatedGraph.nodes);
+				}
+				showToast(`Promoted "${target.title}" to root HEAD`, "info");
+			}
+		},
+		[graph.nodes, persistLayoutForNodes, requestJson, showToast],
 	);
 
 	const handleNodeClick = useCallback(
 		(event: ReactMouseEvent, clicked: ThreadFlowNode) => {
 			const target = clicked.data.node;
-			setPanel({ kind: "inspect", nodeId: target.id });
-			if (target.blockId !== null && event.detail <= 1) {
-				void dockNode(target.id, false);
+			if (target.blockId !== null) {
+				setPanel({ kind: "closed" });
+				if (event.detail <= 1) {
+					void dockNode(target.id, true);
+				}
+				return;
 			}
+			setPanel({ kind: "inspect", nodeId: target.id });
 		},
 		[dockNode],
 	);
@@ -1841,12 +2399,15 @@ function GraphWorkspace() {
 	const handleNodeDoubleClick = useCallback(
 		(_event: ReactMouseEvent, clicked: ThreadFlowNode) => {
 			const target = clicked.data.node;
-			setPanel({ kind: "inspect", nodeId: target.id });
 			if (target.blockId !== null) {
+				setPanel({ kind: "closed" });
 				void dockNode(target.id, true);
+			} else if (target.status !== "done") {
+				setPanel({ kind: "closed" });
+				handleQuickStart(target.id);
 			}
 		},
-		[dockNode],
+		[dockNode, handleQuickStart],
 	);
 
 	const handleConnect = useCallback(
@@ -1899,29 +2460,8 @@ function GraphWorkspace() {
 	);
 
 	const handleAutoLayout = useCallback(async () => {
-		if (graph.nodes.length === 0) {
-			return;
-		}
-		const fresh = computeDagrePositions(graph.nodes);
-		setPositionOverrides(fresh);
-		window.requestAnimationFrame(() => {
-			void fitView({ padding: 0.18, duration: 240 });
-		});
-		await Promise.all(
-			graph.nodes.map((node) => {
-				const nextPos = fresh.get(node.id);
-				if (!nextPos) {
-					return Promise.resolve();
-				}
-				const patch: UpdateNodeInput = { position: nextPos };
-				return requestJson(
-					`/api/nodes/${encodeURIComponent(node.id)}`,
-					{ method: "PATCH", body: JSON.stringify(patch) },
-					"Failed to persist layout",
-				);
-			}),
-		);
-	}, [fitView, graph.nodes, requestJson]);
+		await persistLayoutForNodes(graph.nodes);
+	}, [graph.nodes, persistLayoutForNodes]);
 
 	useEffect(() => {
 		commandRuntimeRef.current = {
@@ -1953,19 +2493,19 @@ function GraphWorkspace() {
 					? createdGraph?.nodes.find((item) => item.id === createdId)
 					: undefined;
 
-				if (startImmediately && createdId && (!createdNode || createdNode.status === "draft")) {
+				if (startImmediately && createdId && (!createdNode || createdNode.blockId === null)) {
 					await requestJson(
-						`/api/nodes/${encodeURIComponent(createdId)}/start`,
+						`/api/nodes/${encodeURIComponent(createdId)}/start?force=1`,
 						{ method: "POST", body: JSON.stringify({}) },
-						"Created draft, but failed to start thread",
+						"Created draft, but failed to launch thread pane",
 					);
 				}
 
-				if (createdId) {
+				if (createdId && startImmediately) {
+					setPanel({ kind: "closed" });
+					void dockNode(createdId, true);
+				} else if (createdId) {
 					setPanel({ kind: "inspect", nodeId: createdId });
-					if (startImmediately) {
-						void dockNode(createdId, false);
-					}
 				} else {
 					setPanel({ kind: "closed" });
 				}
@@ -2009,12 +2549,13 @@ function GraphWorkspace() {
 					return;
 				}
 				const started = await requestJson(
-					`/api/nodes/${encodeURIComponent(nodeId)}/start`,
+					`/api/nodes/${encodeURIComponent(nodeId)}/start?force=1`,
 					{ method: "POST", body: JSON.stringify({}) },
-					"Failed to start thread",
+					"Failed to launch thread pane",
 				);
 				if (started.ok) {
-					void dockNode(nodeId, false);
+					setPanel({ kind: "closed" });
+					void dockNode(nodeId, true);
 				}
 			} finally {
 				setBusy(false);
@@ -2040,6 +2581,22 @@ function GraphWorkspace() {
 		[requestJson],
 	);
 
+	const handleReopen = useCallback(
+		async (nodeId: string) => {
+			setBusy(true);
+			try {
+				await requestJson(
+					`/api/nodes/${encodeURIComponent(nodeId)}/reopen`,
+					{ method: "POST", body: JSON.stringify({}) },
+					"Failed to undo done flag",
+				);
+			} finally {
+				setBusy(false);
+			}
+		},
+		[requestJson],
+	);
+
 	const handleSaveNote = useCallback(
 		async (nodeId: string, note: string) => {
 			setBusy(true);
@@ -2056,6 +2613,41 @@ function GraphWorkspace() {
 			} finally {
 				setBusy(false);
 			}
+		},
+		[requestJson, showToast],
+	);
+
+	const handleChangeMode = useCallback(
+		async (nodeId: string, mode: ThreadMode) => {
+			setBusy(true);
+			try {
+				const patch: UpdateNodeInput = { mode };
+				const res = await requestJson(
+					`/api/nodes/${encodeURIComponent(nodeId)}`,
+					{ method: "PATCH", body: JSON.stringify(patch) },
+					"Failed to update mode",
+				);
+				if (res.ok) {
+					showToast(`Switched mode to ${mode}`, "info");
+				}
+			} finally {
+				setBusy(false);
+			}
+		},
+		[requestJson, showToast],
+	);
+
+	const handleSendMessage = useCallback(
+		async (nodeId: string, message: string): Promise<boolean> => {
+			const res = await requestJson(
+				`/api/nodes/${encodeURIComponent(nodeId)}/send`,
+				{ method: "POST", body: JSON.stringify({ message }) },
+				"Failed to send message to agent pane",
+			);
+			if (res.ok) {
+				showToast("Sent message to agent pane", "info");
+			}
+			return res.ok;
 		},
 		[requestJson, showToast],
 	);
@@ -2091,7 +2683,7 @@ function GraphWorkspace() {
 	const inspectedView = inspectedNode ? derivedViews.get(inspectedNode.id) : undefined;
 
 	return (
-		<div className="app-shell">
+		<div className="app-shell" data-layout={viewportMetrics.layoutMode}>
 			<header className="topbar">
 				<div className="topbar-left">
 					<div className="brand-title">
@@ -2105,7 +2697,7 @@ function GraphWorkspace() {
 						onChange={(event) => {
 							setRootFilter(event.target.value);
 							window.requestAnimationFrame(() => {
-								void fitView({ padding: 0.18, duration: 220 });
+								void fitView({ padding: 0.18, maxZoom: fitMaxZoomRef.current, duration: 220 });
 							});
 						}}
 					>
@@ -2144,7 +2736,11 @@ function GraphWorkspace() {
 									onClick={() => setStatusFilter(pill.key)}
 								>
 									<span>{pill.label}</span>
-									<span className={["filter-count", badgeTone].filter(Boolean).join(" ")}>
+									<span
+										className={["filter-count", badgeTone, count === 0 ? "is-zero" : ""]
+											.filter(Boolean)
+											.join(" ")}
+									>
 										{count}
 									</span>
 								</button>
@@ -2182,7 +2778,7 @@ function GraphWorkspace() {
 				</div>
 			</header>
 
-			<main className="canvas-stage">
+			<main className="canvas-stage" ref={canvasStageRef}>
 				<ReactFlow<ThreadFlowNode, DependencyFlowEdge>
 					nodes={flowNodes}
 					edges={flowEdges}
@@ -2190,6 +2786,7 @@ function GraphWorkspace() {
 					edgeTypes={EDGE_TYPES}
 					onNodesChange={handleNodesChange}
 					onEdgesChange={handleEdgesChange}
+					onNodeDrag={handleNodeDrag}
 					onNodeDragStop={handleNodeDragStop}
 					onNodeClick={handleNodeClick}
 					onNodeDoubleClick={handleNodeDoubleClick}
@@ -2205,10 +2802,10 @@ function GraphWorkspace() {
 							setPanel({ kind: "closed" });
 						}
 					}}
-					minZoom={0.2}
+					minZoom={0.08}
 					maxZoom={1.75}
 					fitView
-					fitViewOptions={{ padding: 0.2, maxZoom: 1.05 }}
+					fitViewOptions={{ padding: 0.18, maxZoom: viewportMetrics.fitMaxZoom }}
 					proOptions={{ hideAttribution: true }}
 				>
 					<Background
@@ -2279,7 +2876,12 @@ function GraphWorkspace() {
 							onClose={() => setPanel({ kind: "closed" })}
 							onFocusTerminal={(nodeId) => dockNode(nodeId, true)}
 							onMarkDone={handleMarkDone}
+							onReopen={handleReopen}
 							onSaveNote={handleSaveNote}
+							onChangeMode={handleChangeMode}
+							onSendMessage={handleSendMessage}
+							onRemoveDependency={removeDependency}
+							onMakeRoot={handleMakeRoot}
 							onAddChild={(nodeId) => setPanel({ kind: "compose", dependsOn: [nodeId] })}
 							onDelete={handleDeleteNode}
 						/>
@@ -2299,7 +2901,8 @@ function GraphWorkspace() {
 				sessionId={urlCtx.session}
 				graph={graph}
 				uiState={currentUiState}
-				onGraphUpdate={applyIncomingGraph}
+				devChatState={devChatState}
+				onDevChatStateChange={setDevChatState}
 			/>
 		</div>
 	);

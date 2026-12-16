@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 import type { AgentKind } from "./types.js";
 
@@ -13,7 +14,7 @@ const REX_PATH_PREFIXES = [
 
 const KICKSTART_INITIAL_DELAY_MS = 1400;
 const KICKSTART_ENTER_DELAY_MS = 350;
-const DOCK_SPLIT_RATIO = 0.56;
+const DOCK_SPLIT_RATIO = 0.68;
 
 export interface SpawnDetachedAgentOptions {
 	readonly sessionId: string;
@@ -23,6 +24,7 @@ export interface SpawnDetachedAgentOptions {
 	readonly agent: AgentKind;
 	readonly briefPath: string;
 	readonly serverUrl: string;
+	readonly skipKickstart?: boolean;
 }
 
 export interface DockBlockBesideGraphOptions {
@@ -49,12 +51,29 @@ export interface RexEventSubscription {
 	close(): void;
 }
 
+export interface DiscoveredRexAgent {
+	readonly blockId: string;
+	readonly windowId: string | null;
+	readonly windowLabel: string;
+	readonly blockLabel: string;
+	readonly agent: AgentKind;
+	readonly title: string;
+	readonly cwd: string;
+}
+
 export interface RexAdapter {
 	spawnDetachedAgent(opts: SpawnDetachedAgentOptions): Promise<{ blockId: string }>;
 	dockBlockBesideGraph(opts: DockBlockBesideGraphOptions): Promise<void>;
 	undockGraphWindow(opts: UndockGraphWindowOptions): Promise<void>;
 	closeBlock(sessionId: string, blockId: string): Promise<void>;
+	focusBlock?(sessionId: string, blockId: string): Promise<void>;
+	sendTextToBlock?(sessionId: string, blockId: string, text: string): Promise<void>;
+	captureBlockOutput?(sessionId: string, blockId: string, maxLines?: number): Promise<string>;
 	listSessionBlockIds(sessionId: string): Promise<Set<string>>;
+	listSessionAgents?(
+		sessionId: string,
+		excludeBlockIds?: ReadonlySet<string>,
+	): Promise<readonly DiscoveredRexAgent[]>;
 	subscribeSessionEvents(
 		sessionId: string,
 		onEvent: (ev: RexSessionEvent) => void,
@@ -268,6 +287,242 @@ function isNotFoundError(error: unknown): boolean {
 	return /not[_ -]?found/i.test(message);
 }
 
+function matchAgentToken(raw: string): AgentKind | null {
+	const trimmed = raw.trim().replace(/^-+/, "");
+	if (!trimmed) {
+		return null;
+	}
+	const base = path.basename(trimmed).toLowerCase();
+	if (base.includes("terminal-browser") || base.includes("rex-graph")) {
+		return null;
+	}
+	if (base === "claude" || base.includes("claude") || /^\d+\.\d+\.\d+$/.test(base)) {
+		return "claude";
+	}
+	if (base === "codex" || base.includes("codex")) {
+		return "codex";
+	}
+	if (base === "opencode" || base.includes("opencode")) {
+		return "opencode";
+	}
+	if (base === "agy" || base.includes("antigravity")) {
+		return "agy";
+	}
+	if (base === "pi") {
+		return "pi";
+	}
+	return null;
+}
+
+function isIgnoredProcessEntry(entry: Record<string, unknown>): boolean {
+	for (const key of ["name", "argv0", "path", "invoked_path"] as const) {
+		const value = entry[key];
+		if (typeof value === "string") {
+			const lower = value.toLowerCase();
+			if (lower.includes("terminal-browser") || lower.includes("rex-graph")) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+function detectAgentInProcessEntry(entry: Record<string, unknown>): AgentKind | null {
+	for (const key of ["name", "argv0", "invoked_path", "path"] as const) {
+		const value = entry[key];
+		if (typeof value === "string") {
+			const matched = matchAgentToken(value);
+			if (matched) {
+				return matched;
+			}
+		}
+	}
+	return null;
+}
+
+export function detectAgentFromProcessPayload(payload: unknown): {
+	readonly agent: AgentKind;
+	readonly cwd: string;
+} | null {
+	if (!isRecord(payload)) {
+		return null;
+	}
+	const entries: Record<string, unknown>[] = [];
+	if (isRecord(payload.foreground)) {
+		entries.push(payload.foreground);
+	}
+	if (Array.isArray(payload.ancestors)) {
+		for (const item of payload.ancestors) {
+			if (isRecord(item)) {
+				entries.push(item);
+			}
+		}
+	}
+	for (const entry of entries) {
+		if (isIgnoredProcessEntry(entry)) {
+			return null;
+		}
+	}
+
+	let detectedAgent: AgentKind | null = null;
+	let detectedCwd = "";
+	for (const entry of entries) {
+		if (!detectedCwd && typeof entry.cwd === "string" && entry.cwd.trim().length > 0) {
+			detectedCwd = entry.cwd.trim();
+		}
+		if (!detectedAgent) {
+			const matched = detectAgentInProcessEntry(entry);
+			if (matched) {
+				detectedAgent = matched;
+				if (typeof entry.cwd === "string" && entry.cwd.trim().length > 0) {
+					detectedCwd = entry.cwd.trim();
+				}
+			}
+		}
+	}
+	if (!detectedAgent) {
+		return null;
+	}
+	if (!detectedCwd && typeof payload.home === "string" && payload.home.trim().length > 0) {
+		detectedCwd = payload.home.trim();
+	}
+	return {
+		agent: detectedAgent,
+		cwd: detectedCwd || process.cwd(),
+	};
+}
+
+export function formatDiscoveredAgentTitle(opts: {
+	readonly agent: AgentKind;
+	readonly terminalTitle: string;
+	readonly blockLabel: string;
+	readonly windowLabel: string;
+	readonly cwd: string;
+}): string {
+	const rawTitle = opts.terminalTitle.trim();
+	const lowerTitle = rawTitle.toLowerCase();
+	const looksLikeShellPrompt = /^[^@\s]+@[^:\s]+:/.test(rawTitle);
+	const looksLikeGenericTitle =
+		rawTitle.length === 0 ||
+		lowerTitle === opts.agent ||
+		lowerTitle === "zsh" ||
+		lowerTitle === "bash" ||
+		lowerTitle === "fish" ||
+		looksLikeShellPrompt;
+	if (!looksLikeGenericTitle) {
+		return rawTitle;
+	}
+
+	const rawBlockLabel = opts.blockLabel.trim();
+	const lowerBlock = rawBlockLabel.toLowerCase();
+	if (
+		rawBlockLabel.length > 0 &&
+		lowerBlock !== "shell" &&
+		lowerBlock !== "graph" &&
+		lowerBlock !== opts.agent
+	) {
+		return rawBlockLabel;
+	}
+
+	const rawWindowLabel = opts.windowLabel.trim();
+	if (rawWindowLabel.length > 0 && !/^Window [0-9a-f]{8}$/i.test(rawWindowLabel)) {
+		return rawWindowLabel;
+	}
+
+	const home = os.homedir();
+	const dirLabel =
+		opts.cwd === home ? "~" : path.basename(opts.cwd.replace(/\/+$/, "")) || opts.cwd;
+	return `${opts.agent} · ${dirLabel}`;
+}
+
+interface SessionBlockDescriptor {
+	readonly blockId: string;
+	readonly windowId: string | null;
+	readonly windowLabel: string;
+	readonly blockLabel: string;
+	readonly isActiveWindow: boolean;
+}
+
+function collectSessionTerminalBlocks(view: unknown): SessionBlockDescriptor[] {
+	if (!isRecord(view) || !Array.isArray(view.windows)) {
+		return [];
+	}
+	const activeWindowId =
+		typeof view.active_window_id === "string" ? view.active_window_id : null;
+	const seen = new Set<string>();
+	const found: SessionBlockDescriptor[] = [];
+
+	for (const win of view.windows) {
+		if (!isRecord(win)) {
+			continue;
+		}
+		const windowId =
+			typeof win.window_id === "string"
+				? win.window_id
+				: typeof win.id === "string"
+					? win.id
+					: null;
+		const windowLabel = typeof win.label === "string" ? win.label : "";
+		const isActiveWindow = windowId !== null && windowId === activeWindowId;
+		if (!Array.isArray(win.layers)) {
+			continue;
+		}
+		for (const layer of win.layers) {
+			if (!isRecord(layer) || !Array.isArray(layer.blocks)) {
+				continue;
+			}
+			for (const block of layer.blocks) {
+				if (!isRecord(block) || typeof block.block_id !== "string") {
+					continue;
+				}
+				if (seen.has(block.block_id)) {
+					continue;
+				}
+				if (
+					typeof block.creator_name === "string" &&
+					block.creator_name !== "com.superlogical.terminal"
+				) {
+					continue;
+				}
+				seen.add(block.block_id);
+				found.push({
+					blockId: block.block_id,
+					windowId,
+					windowLabel,
+					blockLabel: typeof block.label === "string" ? block.label : "",
+					isActiveWindow,
+				});
+			}
+		}
+	}
+
+	found.sort((a, b) => Number(b.isActiveWindow) - Number(a.isActiveWindow));
+	return found;
+}
+
+async function callRexBlockMethod(
+	rexBin: string,
+	sessionId: string,
+	blockId: string,
+	method: string,
+): Promise<unknown> {
+	const stdout = await runRexCommand(rexBin, [
+		"block",
+		"call",
+		"-s",
+		sessionId,
+		"-b",
+		blockId,
+		method,
+		"{}",
+	]);
+	const trimmed = stdout.trim();
+	if (!trimmed) {
+		return {};
+	}
+	return JSON.parse(trimmed);
+}
+
 export function createLiveRexAdapter(options?: LiveRexAdapterOptions): RexAdapter {
 	const rexBin = options?.rexBin ?? "rex";
 	const kickstartInitialDelayMs =
@@ -294,34 +549,36 @@ export function createLiveRexAdapter(options?: LiveRexAdapterOptions): RexAdapte
 				throw new Error("session.new_block did not return a block_id");
 			}
 			const blockId = response.block_id;
-			const kickstartMessage = `Read ${opts.briefPath} and follow its instructions.`;
+			if (!opts.skipKickstart) {
+				const kickstartMessage = `Read ${opts.briefPath} and follow its instructions.`;
 
-			const timer = setTimeout(() => {
-				void (async () => {
-					try {
-						await runRexCommand(rexBin, [
-							"send",
-							"-s",
-							opts.sessionId,
-							"-b",
-							blockId,
-							kickstartMessage,
-						]);
-						await unrefDelay(kickstartEnterDelayMs);
-						await runRexCommand(rexBin, [
-							"send-key",
-							"-s",
-							opts.sessionId,
-							"-b",
-							blockId,
-							"enter",
-						]);
-					} catch {
-						return;
-					}
-				})();
-			}, kickstartInitialDelayMs);
-			timer.unref();
+				const timer = setTimeout(() => {
+					void (async () => {
+						try {
+							await runRexCommand(rexBin, [
+								"send",
+								"-s",
+								opts.sessionId,
+								"-b",
+								blockId,
+								kickstartMessage,
+							]);
+							await unrefDelay(kickstartEnterDelayMs);
+							await runRexCommand(rexBin, [
+								"send-key",
+								"-s",
+								opts.sessionId,
+								"-b",
+								blockId,
+								"enter",
+							]);
+						} catch {
+							return;
+						}
+					})();
+				}, kickstartInitialDelayMs);
+				timer.unref();
+			}
 
 			return { blockId };
 		},
@@ -346,7 +603,7 @@ export function createLiveRexAdapter(options?: LiveRexAdapterOptions): RexAdapte
 					block_id: opts.targetBlockId,
 					anchor_block_id: opts.graphBlockId,
 					direction: "horizontal",
-					side: "after",
+					side: "before",
 					ratio: DOCK_SPLIT_RATIO,
 				});
 			}
@@ -384,6 +641,100 @@ export function createLiveRexAdapter(options?: LiveRexAdapterOptions): RexAdapte
 				}
 				throw error;
 			}
+		},
+
+		async focusBlock(sessionId: string, blockId: string): Promise<void> {
+			await callRexApi(rexBin, sessionId, "session.focus_block", {
+				block_id: blockId,
+			});
+		},
+
+		async sendTextToBlock(sessionId: string, blockId: string, text: string): Promise<void> {
+			const normalized = text.replace(/\r?\n+/g, " ").trim();
+			if (!normalized) {
+				return;
+			}
+			await runRexCommand(rexBin, ["send", "-s", sessionId, "-b", blockId, normalized]);
+			await unrefDelay(kickstartEnterDelayMs);
+			await runRexCommand(rexBin, ["send-key", "-s", sessionId, "-b", blockId, "enter"]);
+		},
+
+		async captureBlockOutput(
+			sessionId: string,
+			blockId: string,
+			maxLines = 80,
+		): Promise<string> {
+			const stdout = await runRexCommand(rexBin, [
+				"capture",
+				"-s",
+				sessionId,
+				"-b",
+				blockId,
+				"--trim",
+			]);
+			const lines = stdout.replace(/\r\n/g, "\n").split("\n");
+			const limit = Math.max(1, Math.min(500, Math.floor(maxLines)));
+			return lines.slice(-limit).join("\n").trimEnd();
+		},
+
+		async listSessionAgents(
+			sessionId: string,
+			excludeBlockIds?: ReadonlySet<string>,
+		): Promise<readonly DiscoveredRexAgent[]> {
+			let view: unknown;
+			try {
+				view = await callRexApi(rexBin, sessionId, "session.view", {});
+			} catch {
+				return [];
+			}
+			const candidates = collectSessionTerminalBlocks(view).filter(
+				(block) =>
+					!excludeBlockIds?.has(block.blockId) && block.blockLabel.toLowerCase() !== "graph",
+			);
+			const results = await Promise.all(
+				candidates.map(async (block): Promise<DiscoveredRexAgent | null> => {
+					let procPayload: unknown;
+					try {
+						procPayload = await callRexBlockMethod(rexBin, sessionId, block.blockId, "process");
+					} catch {
+						return null;
+					}
+					const detected = detectAgentFromProcessPayload(procPayload);
+					if (!detected) {
+						return null;
+					}
+					let terminalTitle = "";
+					try {
+						const titlePayload = await callRexBlockMethod(
+							rexBin,
+							sessionId,
+							block.blockId,
+							"title",
+						);
+						if (isRecord(titlePayload) && typeof titlePayload.title === "string") {
+							terminalTitle = titlePayload.title;
+						}
+					} catch {
+						terminalTitle = "";
+					}
+					return {
+						blockId: block.blockId,
+						windowId: block.windowId,
+						windowLabel: block.windowLabel,
+						blockLabel: block.blockLabel,
+						agent: detected.agent,
+						title: formatDiscoveredAgentTitle({
+							agent: detected.agent,
+							terminalTitle,
+							blockLabel: block.blockLabel,
+							windowLabel: block.windowLabel,
+							cwd: detected.cwd,
+						}),
+						cwd: detected.cwd,
+					};
+				}),
+			);
+			return results.filter((entry): entry is DiscoveredRexAgent => entry !== null);
 		},
 
 		async listSessionBlockIds(sessionId: string): Promise<Set<string>> {

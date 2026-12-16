@@ -20,5 +20,18 @@
 	<body>
 		<div id="root"></div>
 		<script type="module" src="/src/ui/main.tsx"></script>
+		<script>
+			window.setTimeout(function () {
+				var root = document.getElementById("root");
+				if (root && root.childElementCount === 0) {
+					var now = Date.now();
+					var last = Number(sessionStorage.getItem("rex-graph-recover-at") || "0");
+					if (now - last > 3000) {
+						sessionStorage.setItem("rex-graph-recover-at", String(now));
+						window.location.reload();
+					}
+				}
+			}, 1800);
+		</script>
 	</body>
 </html>

@@ -165,6 +165,23 @@ class SseEventCollector {
 		});
 	}
 
+	async waitForEvent(
+		predicate: (ev: ParsedSseEvent) => boolean,
+		timeoutMs = 3000,
+	): Promise<ParsedSseEvent> {
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) {
+				throw new Error("Timed out waiting for matching SSE event");
+			}
+			const ev = await this.nextEvent(remaining);
+			if (predicate(ev)) {
+				return ev;
+			}
+		}
+	}
+
 	close(): void {
 		this.controller.abort();
 	}
@@ -241,6 +258,8 @@ describe("rex-graph MCP server, app command bridge, and dev AI chat", () => {
 			stateDir,
 			rex: fakeRex.adapter,
 			...(opts?.devMode !== undefined ? { devMode: opts.devMode } : {}),
+			...(opts?.uiDistDir !== undefined ? { uiDistDir: opts.uiDistDir } : {}),
+			...(opts?.watchUiDist !== undefined ? { watchUiDist: opts.watchUiDist } : {}),
 			...(opts?.opencodeBin !== undefined ? { opencodeBin: opts.opencodeBin } : {}),
 			...(opts?.projectRoot !== undefined ? { projectRoot: opts.projectRoot } : {}),
 			...(opts?.claudeBin !== undefined ? { claudeBin: opts.claudeBin } : {}),
@@ -327,7 +346,7 @@ describe("rex-graph MCP server, app command bridge, and dev AI chat", () => {
 		expect(meta.name).toBe("rex-graph");
 		expect(meta.protocol).toBe("mcp-streamable-http");
 		expect(meta.endpoint).toBe("/mcp");
-		expect(meta.tools).toHaveLength(8);
+		expect(meta.tools).toHaveLength(12);
 
 		const init = await callMcp(baseUrl, {
 			jsonrpc: "2.0",
@@ -364,8 +383,12 @@ describe("rex-graph MCP server, app command bridge, and dev AI chat", () => {
 			"update_thread",
 			"start_thread",
 			"complete_thread",
+			"reopen_thread",
 			"delete_thread",
 			"dock_thread",
+			"send_to_thread",
+			"report_to_parent",
+			"read_thread_output",
 			"run_app_action",
 		]);
 
@@ -590,6 +613,26 @@ describe("rex-graph MCP server, app command bridge, and dev AI chat", () => {
 			expect(completedParsed.payload.startedIds).toEqual([childNodeId]);
 		}
 
+		const reopenRoot = await callMcp(
+			baseUrl,
+			{
+				jsonrpc: "2.0",
+				id: 13,
+				method: "tools/call",
+				params: {
+					name: "reopen_thread",
+					arguments: { nodeId: rootNodeId },
+				},
+			},
+			{ session },
+		);
+		const reopenedParsed = parseToolTextJson(reopenRoot.json);
+		expect(reopenedParsed.isError).toBe(false);
+		if (isRecord(reopenedParsed.payload) && isRecord(reopenedParsed.payload.node)) {
+			expect(reopenedParsed.payload.node.status).toBe("needs_you");
+			expect(reopenedParsed.payload.node.note).toBe("Spec approved");
+		}
+
 		const appStateCall = await callMcp(
 			baseUrl,
 			{
@@ -716,7 +759,7 @@ describe("rex-graph MCP server, app command bridge, and dev AI chat", () => {
 			{ session },
 		);
 
-		const cmdEvent = await collector.nextEvent();
+		const cmdEvent = await collector.waitForEvent((ev) => ev.event === "app_command");
 		expect(cmdEvent.event).toBe("app_command");
 		if (!isAppCommandRequest(cmdEvent.data)) {
 			throw new Error(`Expected AppCommandRequest over SSE, got ${JSON.stringify(cmdEvent.data)}`);
@@ -1174,5 +1217,148 @@ describe("rex-graph MCP server, app command bridge, and dev AI chat", () => {
 			}),
 		});
 		expect(badImgRes.status).toBe(400);
+
+		const streamRes = await fetch(`${baseUrl}/api/dev/chat?session=oc-sess&stream=1`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "text/event-stream",
+			},
+			body: JSON.stringify({
+				model: "claude-agent/sonnet",
+				messages: [{ role: "user", content: "Stream progress" }],
+			}),
+		});
+		expect(streamRes.status).toBe(200);
+		expect(streamRes.headers.get("content-type")).toContain("text/event-stream");
+		const streamBody = await streamRes.text();
+		const events = streamBody
+			.split("\n\n")
+			.map((block) => block.trim())
+			.filter((block) => block.startsWith("data:"))
+			.map((block) => JSON.parse(block.slice(5).trim()));
+		expect(events.some((ev) => ev.kind === "status" && ev.phase === "starting")).toBe(true);
+		expect(events.some((ev) => ev.kind === "status" && ev.phase === "thinking")).toBe(true);
+		expect(
+			events.some(
+				(ev) => ev.kind === "status" && ev.phase === "tool" && ev.label === "Editing styles.css",
+			),
+		).toBe(true);
+		expect(events.some((ev) => ev.kind === "tool" && ev.trace?.name === "edit")).toBe(true);
+		expect(events.some((ev) => ev.kind === "status" && ev.phase === "generating")).toBe(true);
+		expect(events.some((ev) => ev.kind === "text" && ev.delta.includes("Updated card padding"))).toBe(
+			true,
+		);
+		expect(events.at(-1)?.kind).toBe("done");
+	});
+
+	it("persists dev chat across restarts, syncs dev_chat across different graph tabs, and broadcasts ui_version on dist updates", async () => {
+		const sharedStateDir = makeTempDir("rex-graph-persist-state-");
+		const uiDistDir = makeTempDir("rex-graph-ui-dist-");
+		fs.writeFileSync(
+			path.join(uiDistDir, "index.html"),
+			'<!doctype html><html><head><script type="module" src="/assets/index-aaa.js"></script><link rel="stylesheet" href="/assets/index-111.css"></head></html>',
+		);
+
+		const server1 = await startTestServer({
+			stateDir: sharedStateDir,
+			uiDistDir,
+			watchUiDist: true,
+			devChatProvider: async () => ({
+				reply: "Persisted reply across tabs.",
+				provider: "opencode",
+				toolCalls: [],
+			}),
+		});
+
+		const sseTabA = new SseEventCollector();
+		openCollectors.push(sseTabA);
+		await sseTabA.connect(`${server1.baseUrl}/api/events?session=tab-session-a`);
+
+		const sseTabB = new SseEventCollector();
+		openCollectors.push(sseTabB);
+		await sseTabB.connect(`${server1.baseUrl}/api/events?session=tab-session-b`);
+
+		await sseTabA.waitForEvent((ev) => ev.event === "dev_chat");
+		await sseTabB.waitForEvent((ev) => ev.event === "dev_chat");
+		const initialUiEv = await sseTabB.waitForEvent((ev) => ev.event === "ui_version");
+		expect(initialUiEv.data).toEqual({
+			jsSrc: "/assets/index-aaa.js",
+			cssHref: "/assets/index-111.css",
+		});
+
+		const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const pngDataUrl = `data:image/png;base64,${pngBytes.toString("base64")}`;
+		const postRes = await fetch(`${server1.baseUrl}/api/dev/chat?session=tab-session-a`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				model: "claude-agent/sonnet",
+				messages: [{ role: "user", content: "Sync this across tabs" }],
+				images: [{ name: "snap.png", mimeType: "image/png", dataUrl: pngDataUrl }],
+			}),
+		});
+		expect(postRes.status).toBe(200);
+
+		const syncedOnTabB = await sseTabB.waitForEvent((ev) => {
+			if (ev.event !== "dev_chat" || !isRecord(ev.data)) {
+				return false;
+			}
+			const run = isRecord(ev.data.run) ? ev.data.run : null;
+			return Array.isArray(ev.data.entries) && ev.data.entries.length === 2 && run?.running === false;
+		});
+		const syncedState = isRecord(syncedOnTabB.data) ? syncedOnTabB.data : {};
+		expect(syncedState.model).toBe("claude-agent/sonnet");
+		const syncedEntries = Array.isArray(syncedState.entries) ? syncedState.entries : [];
+		const firstEntry = isRecord(syncedEntries[0]) ? syncedEntries[0] : {};
+		const secondEntry = isRecord(syncedEntries[1]) ? syncedEntries[1] : {};
+		expect(firstEntry.content).toBe("Sync this across tabs");
+		const firstImages = Array.isArray(firstEntry.images) ? firstEntry.images : [];
+		expect(firstImages).toHaveLength(1);
+		expect(secondEntry.content).toBe("Persisted reply across tabs.");
+
+		const firstImage = isRecord(firstImages[0]) ? firstImages[0] : {};
+		const attachmentUrl = typeof firstImage.url === "string" ? firstImage.url : "";
+		expect(attachmentUrl.startsWith("/api/dev/attachments/")).toBe(true);
+		const attachmentRes = await fetch(`${server1.baseUrl}${attachmentUrl}`);
+		expect(attachmentRes.status).toBe(200);
+		expect(attachmentRes.headers.get("content-type")).toBe("image/png");
+		expect(Buffer.from(await attachmentRes.arrayBuffer()).equals(pngBytes)).toBe(true);
+
+		fs.writeFileSync(
+			path.join(uiDistDir, "index.html"),
+			'<!doctype html><html><head><script type="module" src="/assets/index-aaa.js"></script><link rel="stylesheet" href="/assets/index-222.css"></head></html>',
+		);
+		const cssUpdateEv = await sseTabB.waitForEvent((ev) => {
+			if (ev.event !== "ui_version" || !isRecord(ev.data)) {
+				return false;
+			}
+			return ev.data.cssHref === "/assets/index-222.css";
+		});
+		expect(cssUpdateEv.data).toEqual({
+			jsSrc: "/assets/index-aaa.js",
+			cssHref: "/assets/index-222.css",
+		});
+
+		sseTabA.close();
+		sseTabB.close();
+		await server1.handle.close();
+
+		const server2 = await startTestServer({
+			stateDir: sharedStateDir,
+			uiDistDir,
+		});
+		const reloadedRes = await fetch(`${server2.baseUrl}/api/dev/chat`);
+		expect(reloadedRes.status).toBe(200);
+		const reloadedState = await reloadedRes.json();
+		expect(reloadedState.entries).toHaveLength(2);
+		expect(reloadedState.entries[0]?.content).toBe("Sync this across tabs");
+		expect(reloadedState.entries[1]?.content).toBe("Persisted reply across tabs.");
+		expect(reloadedState.model).toBe("claude-agent/sonnet");
+
+		const clearRes = await fetch(`${server2.baseUrl}/api/dev/chat`, { method: "DELETE" });
+		expect(clearRes.status).toBe(200);
+		const clearedState = await clearRes.json();
+		expect(clearedState.entries).toEqual([]);
 	});
 });
