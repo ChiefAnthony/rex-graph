@@ -4,10 +4,14 @@ import {
 	useMemo,
 	useRef,
 	useState,
+	type ChangeEvent,
+	type ClipboardEvent,
+	type DragEvent,
 	type FormEvent,
 	type KeyboardEvent,
 } from "react";
 import type {
+	DevChatImage,
 	DevChatMessage,
 	DevChatRequest,
 	DevChatResponse,
@@ -30,6 +34,7 @@ type ChatEntry =
 			readonly id: number;
 			readonly role: "user";
 			readonly content: string;
+			readonly images: readonly DevChatImage[];
 	  }
 	| {
 			readonly id: number;
@@ -39,6 +44,29 @@ type ChatEntry =
 	  };
 
 const MODEL_STORAGE_KEY = "rex-graph-dev-model";
+const MAX_PENDING_IMAGES = 6;
+
+function readFileAsImage(file: File): Promise<DevChatImage | null> {
+	if (!file.type.startsWith("image/")) {
+		return Promise.resolve(null);
+	}
+	return new Promise((resolve) => {
+		const reader = new FileReader();
+		reader.onload = () => {
+			if (typeof reader.result === "string") {
+				resolve({
+					name: file.name || `screenshot-${Date.now()}.png`,
+					mimeType: file.type || "image/png",
+					dataUrl: reader.result,
+				});
+			} else {
+				resolve(null);
+			}
+		};
+		reader.onerror = () => resolve(null);
+		reader.readAsDataURL(file);
+	});
+}
 
 const STARTER_PROMPTS: readonly string[] = [
 	"Inspect the current card layout and suggest UI tweaks",
@@ -183,13 +211,34 @@ export function DevChatPanel({
 	const [models, setModels] = useState<readonly string[]>([]);
 	const [selectedModel, setSelectedModel] = useState<string>(() => readStoredModel());
 	const [opencodeSessionId, setOpencodeSessionId] = useState<string | null>(null);
+	const [pendingImages, setPendingImages] = useState<readonly DevChatImage[]>([]);
+	const [dragging, setDragging] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 
 	const entryCounterRef = useRef(0);
 	const entriesRef = useRef<readonly ChatEntry[]>(entries);
+	const pendingImagesRef = useRef<readonly DevChatImage[]>(pendingImages);
+	const fileInputRef = useRef<HTMLInputElement | null>(null);
 	const mountedRef = useRef(true);
 	const modelsLoadedRef = useRef(false);
 	const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+	useEffect(() => {
+		pendingImagesRef.current = pendingImages;
+	}, [pendingImages]);
+
+	const addImageFiles = useCallback(async (files: readonly File[]) => {
+		const imageFiles = files.filter((file) => file.type.startsWith("image/"));
+		if (imageFiles.length === 0) {
+			return;
+		}
+		const decoded = await Promise.all(imageFiles.map((file) => readFileAsImage(file)));
+		const valid = decoded.filter((item): item is DevChatImage => item !== null);
+		if (valid.length === 0 || !mountedRef.current) {
+			return;
+		}
+		setPendingImages((prev) => [...prev, ...valid].slice(0, MAX_PENDING_IMAGES));
+	}, []);
 
 	useEffect(() => {
 		if (!expanded || modelsLoadedRef.current) {
@@ -250,19 +299,29 @@ export function DevChatPanel({
 	const sendPrompt = useCallback(
 		async (rawText: string) => {
 			const trimmed = rawText.trim();
-			if (trimmed.length === 0 || loading) {
+			const attachedImages = pendingImagesRef.current;
+			if ((trimmed.length === 0 && attachedImages.length === 0) || loading) {
 				return;
 			}
+			const effectiveContent =
+				trimmed.length > 0
+					? trimmed
+					: attachedImages.length === 1
+						? "Inspect the attached image."
+						: `Inspect the ${attachedImages.length} attached images.`;
 			entryCounterRef.current += 1;
 			const userEntry: ChatEntry = {
 				id: entryCounterRef.current,
 				role: "user",
-				content: trimmed,
+				content: effectiveContent,
+				images: attachedImages,
 			};
 			const nextEntries = [...entriesRef.current, userEntry];
 			entriesRef.current = nextEntries;
 			setEntries(nextEntries);
 			setInput("");
+			pendingImagesRef.current = [];
+			setPendingImages([]);
 			setError(null);
 			setLoading(true);
 
@@ -278,6 +337,7 @@ export function DevChatPanel({
 				},
 				...(selectedModel ? { model: selectedModel } : {}),
 				...(opencodeSessionId ? { opencodeSessionId } : {}),
+				...(attachedImages.length > 0 ? { images: attachedImages } : {}),
 			};
 
 			try {
@@ -352,9 +412,61 @@ export function DevChatPanel({
 
 	const handleClear = () => {
 		entriesRef.current = [];
+		pendingImagesRef.current = [];
 		setEntries([]);
+		setPendingImages([]);
 		setError(null);
 		setOpencodeSessionId(null);
+	};
+
+	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+		const files: File[] = [];
+		for (const item of Array.from(event.clipboardData.items)) {
+			if (item.kind === "file" && item.type.startsWith("image/")) {
+				const file = item.getAsFile();
+				if (file) {
+					files.push(file);
+				}
+			}
+		}
+		if (files.length > 0) {
+			event.preventDefault();
+			void addImageFiles(files);
+		}
+	};
+
+	const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+		const list = event.target.files ? Array.from(event.target.files) : [];
+		event.target.value = "";
+		if (list.length > 0) {
+			void addImageFiles(list);
+		}
+	};
+
+	const handleDragOver = (event: DragEvent<HTMLElement>) => {
+		if (Array.from(event.dataTransfer.types).includes("Files")) {
+			event.preventDefault();
+			setDragging(true);
+		}
+	};
+
+	const handleDragLeave = (event: DragEvent<HTMLElement>) => {
+		if (event.currentTarget === event.target) {
+			setDragging(false);
+		}
+	};
+
+	const handleDrop = (event: DragEvent<HTMLElement>) => {
+		event.preventDefault();
+		setDragging(false);
+		const files = Array.from(event.dataTransfer.files);
+		if (files.length > 0) {
+			void addImageFiles(files);
+		}
+	};
+
+	const removePendingImage = (index: number) => {
+		setPendingImages((prev) => prev.filter((_, idx) => idx !== index));
 	};
 
 	const drawerOpen = uiState.panel.kind !== "closed";
@@ -376,7 +488,13 @@ export function DevChatPanel({
 					<span className="dev-chat-pill-count">{graph.nodes.length}</span>
 				</button>
 			) : (
-				<section className="dev-chat-card" aria-label="Dev AI chat">
+				<section
+					className={`dev-chat-card ${dragging ? "is-dragging" : ""}`}
+					aria-label="Dev AI chat"
+					onDragOver={handleDragOver}
+					onDragLeave={handleDragLeave}
+					onDrop={handleDrop}
+				>
 					<header className="dev-chat-header">
 						<div className="dev-chat-header-left">
 							<span className="dev-chat-dot" aria-hidden="true" />
@@ -462,7 +580,21 @@ export function DevChatPanel({
 							entries.map((entry) =>
 								entry.role === "user" ? (
 									<div key={entry.id} className="dev-chat-row role-user">
-										<div className="dev-chat-bubble bubble-user">{entry.content}</div>
+										<div className="dev-chat-bubble bubble-user">
+											{entry.images.length > 0 && (
+												<div className="dev-chat-bubble-images">
+													{entry.images.map((img, imgIdx) => (
+														<img
+															key={`${entry.id}-img-${imgIdx}`}
+															src={img.dataUrl}
+															alt={img.name}
+															className="dev-chat-bubble-thumb"
+														/>
+													))}
+												</div>
+											)}
+											<span>{entry.content}</span>
+										</div>
 									</div>
 								) : (
 									<div key={entry.id} className="dev-chat-row role-assistant">
@@ -511,7 +643,43 @@ export function DevChatPanel({
 						<div ref={messagesEndRef} />
 					</div>
 
+					{pendingImages.length > 0 && (
+						<div className="dev-chat-attachments" aria-label="Attached images">
+							{pendingImages.map((img, index) => (
+								<div key={`${img.name}-${index}`} className="dev-chat-thumb-wrap">
+									<img src={img.dataUrl} alt={img.name} className="dev-chat-thumb" />
+									<button
+										type="button"
+										className="dev-chat-thumb-remove"
+										aria-label={`Remove ${img.name}`}
+										onClick={() => removePendingImage(index)}
+									>
+										×
+									</button>
+								</div>
+							))}
+						</div>
+					)}
+
 					<form className="dev-chat-composer" onSubmit={handleSubmit}>
+						<input
+							ref={fileInputRef}
+							type="file"
+							accept="image/*"
+							multiple
+							hidden
+							onChange={handleFileChange}
+						/>
+						<button
+							type="button"
+							className="dev-chat-attach"
+							title="Attach image (or paste / drop)"
+							aria-label="Attach image"
+							disabled={loading || pendingImages.length >= MAX_PENDING_IMAGES}
+							onClick={() => fileInputRef.current?.click()}
+						>
+							Img
+						</button>
 						<textarea
 							className="dev-chat-input"
 							rows={2}
@@ -519,12 +687,13 @@ export function DevChatPanel({
 							disabled={loading}
 							onChange={(event) => setInput(event.target.value)}
 							onKeyDown={handleKeyDown}
-							placeholder="Edit UI or ask opencode… (Enter to send)"
+							onPaste={handlePaste}
+							placeholder="Edit UI, paste screenshot, or drop image…"
 						/>
 						<button
 							type="submit"
 							className="dev-chat-send"
-							disabled={loading || input.trim().length === 0}
+							disabled={loading || (input.trim().length === 0 && pendingImages.length === 0)}
 						>
 							{loading ? "Thinking…" : "Send"}
 						</button>

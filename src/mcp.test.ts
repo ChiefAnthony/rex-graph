@@ -1139,5 +1139,40 @@ describe("rex-graph MCP server, app command bridge, and dev AI chat", () => {
 		expect(recorded[2]?.args).toContain("--session");
 		expect(recorded[2]?.args).toContain("ses_oc_test_1");
 		expect(recorded[2]?.args).toContain("openai/gpt-6.3-astra");
+
+		const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const pngDataUrl = `data:image/png;base64,${pngBytes.toString("base64")}`;
+		const imgChatRes = await fetch(`${baseUrl}/api/dev/chat?session=oc-sess`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				model: "claude-agent/sonnet",
+				messages: [{ role: "user", content: "Fix this spacing" }],
+				images: [{ name: "shot.png", mimeType: "image/png", dataUrl: pngDataUrl }],
+			}),
+		});
+		expect(imgChatRes.status).toBe(200);
+
+		const recordedWithImg = fs
+			.readFileSync(argsLogPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		const imgCallArgs: string[] = recordedWithImg[3]?.args ?? [];
+		const fileFlagIndex = imgCallArgs.indexOf("--file");
+		expect(fileFlagIndex).toBeGreaterThan(-1);
+		const savedImagePath = imgCallArgs[fileFlagIndex + 1] ?? "";
+		expect(savedImagePath.endsWith(".png")).toBe(true);
+		expect(fs.readFileSync(savedImagePath).equals(pngBytes)).toBe(true);
+
+		const badImgRes = await fetch(`${baseUrl}/api/dev/chat?session=oc-sess`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				messages: [{ role: "user", content: "Bad file" }],
+				images: [{ name: "note.txt", mimeType: "text/plain", dataUrl: "data:text/plain;base64,aGk=" }],
+			}),
+		});
+		expect(badImgRes.status).toBe(400);
 	});
 });

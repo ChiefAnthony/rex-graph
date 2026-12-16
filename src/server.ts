@@ -28,6 +28,7 @@ import {
 	type CreateNodeInput,
 	DEFAULT_PORT,
 	type DerivedNodeView,
+	type DevChatImage,
 	type DevChatMessage,
 	type DevChatRequest,
 	type DockInput,
@@ -109,6 +110,9 @@ const CORS_HEADERS: Record<string, string> = {
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_DEV_CHAT_BODY_BYTES = 20 * 1024 * 1024;
+const MAX_DEV_CHAT_IMAGES = 6;
+const IMAGE_DATA_URL_PREFIX = /^data:(image\/[a-zA-Z0-9.+-]+);base64,/;
 const APP_COMMAND_TIMEOUT_MS = 5000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -528,6 +532,38 @@ function parseDevChatRequest(raw: unknown): ParseResult<DevChatRequest> {
 			opencodeSessionId = raw.opencodeSessionId.trim();
 		}
 	}
+	let images: DevChatImage[] | undefined;
+	if (raw.images !== undefined) {
+		if (!Array.isArray(raw.images)) {
+			return { kind: "error", message: "images must be an array" };
+		}
+		if (raw.images.length > MAX_DEV_CHAT_IMAGES) {
+			return { kind: "error", message: `At most ${MAX_DEV_CHAT_IMAGES} images can be attached` };
+		}
+		const parsedImages: DevChatImage[] = [];
+		for (const item of raw.images) {
+			if (!isRecord(item)) {
+				return { kind: "error", message: "Each image must be an object" };
+			}
+			if (typeof item.name !== "string" || item.name.trim().length === 0) {
+				return { kind: "error", message: "Each image must have a non-empty name" };
+			}
+			if (typeof item.mimeType !== "string" || !item.mimeType.startsWith("image/")) {
+				return { kind: "error", message: "Each image mimeType must start with image/" };
+			}
+			if (typeof item.dataUrl !== "string" || !IMAGE_DATA_URL_PREFIX.test(item.dataUrl)) {
+				return { kind: "error", message: "Each image dataUrl must be a base64 image data URL" };
+			}
+			parsedImages.push({
+				name: item.name.trim(),
+				mimeType: item.mimeType.trim(),
+				dataUrl: item.dataUrl,
+			});
+		}
+		if (parsedImages.length > 0) {
+			images = parsedImages;
+		}
+	}
 	if (raw.uiState !== undefined) {
 		const parsedUiState = parseUiClientState(raw.uiState);
 		if (parsedUiState.kind === "error") {
@@ -540,6 +576,7 @@ function parseDevChatRequest(raw: unknown): ParseResult<DevChatRequest> {
 				uiState: parsedUiState.value,
 				...(model !== undefined ? { model } : {}),
 				...(opencodeSessionId !== undefined ? { opencodeSessionId } : {}),
+				...(images !== undefined ? { images } : {}),
 			},
 		};
 	}
@@ -549,6 +586,7 @@ function parseDevChatRequest(raw: unknown): ParseResult<DevChatRequest> {
 			messages,
 			...(model !== undefined ? { model } : {}),
 			...(opencodeSessionId !== undefined ? { opencodeSessionId } : {}),
+			...(images !== undefined ? { images } : {}),
 		},
 	};
 }
@@ -564,7 +602,10 @@ function getHeaderValue(req: http.IncomingMessage, name: string): string | undef
 	return undefined;
 }
 
-function readRequestBody(req: http.IncomingMessage): Promise<ParseResult<unknown>> {
+function readRequestBody(
+	req: http.IncomingMessage,
+	maxBytes = MAX_BODY_BYTES,
+): Promise<ParseResult<unknown>> {
 	return new Promise((resolve) => {
 		const chunks: Buffer[] = [];
 		let totalBytes = 0;
@@ -572,7 +613,7 @@ function readRequestBody(req: http.IncomingMessage): Promise<ParseResult<unknown
 
 		req.on("data", (chunk: Buffer) => {
 			totalBytes += chunk.length;
-			if (totalBytes > MAX_BODY_BYTES) {
+			if (totalBytes > maxBytes) {
 				tooLarge = true;
 				return;
 			}
@@ -1628,7 +1669,7 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 					sendJson(res, 403, { error: "Dev AI chat is only enabled in development mode" });
 					return;
 				}
-				const bodyResult = await readRequestBody(req);
+				const bodyResult = await readRequestBody(req, MAX_DEV_CHAT_BODY_BYTES);
 				if (bodyResult.kind === "error") {
 					sendJson(res, 400, { error: bodyResult.message });
 					return;
@@ -1650,6 +1691,8 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 					...(parsed.value.opencodeSessionId !== undefined
 						? { opencodeSessionId: parsed.value.opencodeSessionId }
 						: {}),
+					...(parsed.value.images !== undefined ? { images: parsed.value.images } : {}),
+					stateDir,
 					...(options?.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
 					serverUrl: resolveServerUrl(),
 					traceRegistry,

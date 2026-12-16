@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { buildRexEnv } from "./rex.js";
 import {
@@ -10,6 +12,7 @@ import {
 	type AppCommandResult,
 	type CreateNodeInput,
 	type DerivedNodeView,
+	type DevChatImage,
 	type DevChatMessage,
 	type DevChatResponse,
 	type DevChatToolTrace,
@@ -123,6 +126,8 @@ export interface RunDevChatOptions {
 	readonly messages: readonly DevChatMessage[];
 	readonly model?: string;
 	readonly opencodeSessionId?: string;
+	readonly images?: readonly DevChatImage[];
+	readonly stateDir?: string;
 	readonly projectRoot?: string;
 	readonly serverUrl: string;
 	readonly traceRegistry: McpTraceRegistry;
@@ -1313,6 +1318,54 @@ function parseOpenCodeJsonLines(stdout: string): {
 	};
 }
 
+function extensionForMime(mimeType: string): string {
+	switch (mimeType.toLowerCase()) {
+		case "image/png":
+			return ".png";
+		case "image/jpeg":
+		case "image/jpg":
+			return ".jpg";
+		case "image/webp":
+			return ".webp";
+		case "image/gif":
+			return ".gif";
+		case "image/svg+xml":
+			return ".svg";
+		default:
+			return ".png";
+	}
+}
+
+function persistDevChatImages(
+	images: readonly DevChatImage[] | undefined,
+	stateDir?: string,
+): string[] {
+	if (!images || images.length === 0) {
+		return [];
+	}
+	const baseDir = stateDir ?? path.join(os.homedir(), ".local", "state", "rex-graph");
+	const dir = path.join(baseDir, "dev-attachments");
+	fs.mkdirSync(dir, { recursive: true });
+	const paths: string[] = [];
+	for (const image of images) {
+		const commaIdx = image.dataUrl.indexOf(",");
+		if (commaIdx === -1) {
+			continue;
+		}
+		const base64 = image.dataUrl.slice(commaIdx + 1);
+		const safeStem = image.name
+			.replace(/\.[^.]+$/, "")
+			.replace(/[^a-zA-Z0-9._-]/g, "_")
+			.slice(0, 40) || "image";
+		const ext = extensionForMime(image.mimeType);
+		const fileName = `${Date.now()}-${randomBytes(4).toString("hex")}-${safeStem}${ext}`;
+		const filePath = path.join(dir, fileName);
+		fs.writeFileSync(filePath, Buffer.from(base64, "base64"));
+		paths.push(filePath);
+	}
+	return paths;
+}
+
 async function runOpenCodeDevChat(
 	options: RunDevChatOptions,
 	systemPrompt: string,
@@ -1320,7 +1373,12 @@ async function runOpenCodeDevChat(
 ): Promise<DevChatResponse> {
 	const projectRoot = options.projectRoot ?? path.resolve(import.meta.dirname, "../..");
 	const opencodeBin = options.opencodeBin ?? "opencode";
+	const imagePaths = persistDevChatImages(options.images, options.stateDir);
 	const latestMessage = options.messages[options.messages.length - 1]?.content ?? "";
+	const attachmentNote =
+		imagePaths.length > 0
+			? `\n\nAttached image files:\n${imagePaths.map((p) => `- ${p}`).join("\n")}`
+			: "";
 	const prompt = options.opencodeSessionId
 		? [
 				"Updated live application state snapshot:",
@@ -1328,8 +1386,8 @@ async function runOpenCodeDevChat(
 				"",
 				"User request:",
 				latestMessage,
-			].join("\n")
-		: buildClaudeConversationPrompt(systemPrompt, options.messages);
+			].join("\n") + attachmentNote
+		: buildClaudeConversationPrompt(systemPrompt, options.messages) + attachmentNote;
 
 	const args = ["run", "--format", "json", "--archived", "--auto"];
 	if (options.model && options.model.trim().length > 0) {
@@ -1337,6 +1395,9 @@ async function runOpenCodeDevChat(
 	}
 	if (options.opencodeSessionId && options.opencodeSessionId.trim().length > 0) {
 		args.push("--session", options.opencodeSessionId.trim());
+	}
+	for (const filePath of imagePaths) {
+		args.push("--file", filePath);
 	}
 	args.push(prompt);
 

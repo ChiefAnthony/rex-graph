@@ -161,11 +161,18 @@ export interface DevChatToolTrace {
 	readonly isError?: boolean;
 }
 
+export interface DevChatImage {
+	readonly name: string;
+	readonly mimeType: string;
+	readonly dataUrl: string;
+}
+
 export interface DevChatRequest {
 	readonly messages: readonly DevChatMessage[];
 	readonly uiState?: UiClientState;
 	readonly model?: string;
 	readonly opencodeSessionId?: string;
+	readonly images?: readonly DevChatImage[];
 }
 
 export interface DevChatResponse {
