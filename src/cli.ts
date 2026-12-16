@@ -2,6 +2,7 @@
 import { execFile, spawn } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
@@ -64,6 +65,7 @@ export interface OpenRexGraphTabResult {
 
 export interface CliDeps {
 	readonly env?: NodeJS.ProcessEnv;
+	readonly stdin?: NodeJS.ReadableStream;
 	readonly stdout?: (line: string) => void;
 	readonly stderr?: (line: string) => void;
 	readonly ensureServer?: (baseUrl: string) => Promise<void>;
@@ -84,6 +86,7 @@ const USAGE_TEXT = [
 	"  dock <nodeId> [--focus] [--session <id>]",
 	"  undock [--session <id>]",
 	"  rm <nodeId> [--session <id>]",
+	"  mcp [--session <id>]",
 	"  help",
 ].join("\n");
 
@@ -312,6 +315,111 @@ export async function resolveSessionId(
 	throw new Error(
 		"Could not resolve a Rex session. Pass --session <id>, set REX_SESSION, or run inside a live Rex session.",
 	);
+}
+
+async function resolveOptionalSessionId(
+	flagSession: string | undefined,
+	env: NodeJS.ProcessEnv,
+): Promise<string> {
+	try {
+		return await resolveSessionId(flagSession, env);
+	} catch {
+		return "default";
+	}
+}
+
+type ExtractedJsonRpcId =
+	| { readonly hasId: true; readonly id: string | number | null }
+	| { readonly hasId: false };
+
+function extractJsonRpcId(rawLine: string): ExtractedJsonRpcId {
+	try {
+		const parsed: unknown = JSON.parse(rawLine);
+		if (!isRecord(parsed) || !("id" in parsed)) {
+			return { hasId: false };
+		}
+		const { id } = parsed;
+		if (typeof id === "string" || typeof id === "number" || id === null) {
+			return { hasId: true, id };
+		}
+		return { hasId: false };
+	} catch {
+		return { hasId: false };
+	}
+}
+
+function formatMcpResponseLine(rawBody: string): string {
+	const trimmed = rawBody.trim();
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		return JSON.stringify(parsed);
+	} catch {
+		return trimmed.replace(/\r?\n/g, " ");
+	}
+}
+
+async function forwardMcpLine(
+	endpoint: string,
+	line: string,
+	stdout: (line: string) => void,
+): Promise<void> {
+	try {
+		const response = await fetch(endpoint, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json",
+			},
+			body: line,
+		});
+		if (response.status === 202 || response.status === 204) {
+			return;
+		}
+		const body = await response.text();
+		if (body.trim().length === 0) {
+			return;
+		}
+		stdout(formatMcpResponseLine(body));
+	} catch (error: unknown) {
+		const extracted = extractJsonRpcId(line);
+		if (!extracted.hasId) {
+			return;
+		}
+		const message = error instanceof Error ? error.message : String(error);
+		stdout(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				id: extracted.id,
+				error: {
+					code: -32603,
+					message,
+				},
+			}),
+		);
+	}
+}
+
+async function runMcpStdioBridge(opts: {
+	readonly endpoint: string;
+	readonly stdin: NodeJS.ReadableStream;
+	readonly stdout: (line: string) => void;
+}): Promise<void> {
+	const rl = createInterface({
+		input: opts.stdin,
+		crlfDelay: Infinity,
+		terminal: false,
+	});
+	try {
+		for await (const rawLine of rl) {
+			const line = rawLine.trim();
+			if (line.length === 0) {
+				continue;
+			}
+			await forwardMcpLine(opts.endpoint, line, opts.stdout);
+		}
+	} finally {
+		rl.close();
+	}
 }
 
 function layoutContainsBlock(layout: unknown, targetBlockId: string): boolean {
@@ -670,6 +778,7 @@ function formatLsLines(graph: GraphState): string[] {
 export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 	process.env.PATH = prependExtraPath(process.env.PATH);
 	const env = deps?.env ?? process.env;
+	const stdin = deps?.stdin ?? process.stdin;
 	const stdout = deps?.stdout ?? ((line: string) => process.stdout.write(`${line}\n`));
 	const stderr = deps?.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
 	const ensureServer = deps?.ensureServer ?? ((url: string) => defaultEnsureServer(url, env));
@@ -993,6 +1102,17 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 					},
 				);
 				stdout(`Removed ${nodeId}`);
+				return 0;
+			}
+
+			case "mcp": {
+				if (positionals.length > 1) {
+					throw new Error("Usage: rex-graph mcp [--session <id>]");
+				}
+				const sessionId = await resolveOptionalSessionId(flags.session, env);
+				await ensureServer(baseUrl);
+				const endpoint = `${baseUrl}/mcp?session=${encodeURIComponent(sessionId)}`;
+				await runMcpStdioBridge({ endpoint, stdin, stdout });
 				return 0;
 			}
 

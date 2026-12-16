@@ -2,6 +2,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "./cli.js";
 import type {
@@ -699,5 +700,221 @@ describe("rex-graph CLI", () => {
 		]);
 		const registerReq = requests.find((item) => item.url.startsWith("/api/register-view"));
 		expect(registerReq?.body).toEqual({ windowId: "w-existing", graphBlockId: "b-existing" });
+	});
+
+	it("mcp forwards JSON-RPC lines sequentially over stdio, skips 202 notifications, compacts responses, and exits 0 on EOF", async () => {
+		const observedHeaders: Array<{ contentType: string | undefined; accept: string | undefined }> =
+			[];
+		const arrivalOrder: string[] = [];
+
+		const { baseUrl, requests } = await startTestServer((req, res, body) => {
+			if (req.method === "POST" && req.url === "/mcp?session=sess-mcp") {
+				observedHeaders.push({
+					contentType: req.headers["content-type"],
+					accept: req.headers.accept,
+				});
+				const method =
+					typeof body === "object" && body !== null && "method" in body && typeof body.method === "string"
+						? body.method
+						: "";
+				arrivalOrder.push(method);
+
+				if (method === "initialize") {
+					setTimeout(() => {
+						res.writeHead(200, { "content-type": "application/json" });
+						res.end(
+							JSON.stringify(
+								{
+									jsonrpc: "2.0",
+									id: 1,
+									result: {
+										protocolVersion: "2025-03-26",
+										serverInfo: { name: "rex-graph", version: "0.1.0" },
+									},
+								},
+								null,
+								2,
+							),
+						);
+					}, 20);
+					return;
+				}
+				if (method === "notifications/initialized") {
+					res.writeHead(202);
+					res.end();
+					return;
+				}
+				if (method === "tools/list") {
+					sendJson(res, 200, {
+						jsonrpc: "2.0",
+						id: 2,
+						result: { tools: [{ name: "get_graph" }] },
+					});
+					return;
+				}
+			}
+			sendJson(res, 404, { error: `Unhandled ${req.method} ${req.url}` });
+		});
+
+		const stdin = new PassThrough();
+		const out: string[] = [];
+		const err: string[] = [];
+
+		stdin.write(
+			`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`,
+		);
+		stdin.write("   \n");
+		stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+		stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
+		stdin.end();
+
+		const code = await runCli(["mcp", "--session", "sess-mcp"], {
+			env: { REX_GRAPH_URL: baseUrl },
+			stdin,
+			stdout: (line) => out.push(line),
+			stderr: (line) => err.push(line),
+		});
+
+		expect(err).toEqual([]);
+		expect(code).toBe(0);
+		expect(arrivalOrder).toEqual(["initialize", "notifications/initialized", "tools/list"]);
+		expect(observedHeaders).toEqual([
+			{ contentType: "application/json", accept: "application/json" },
+			{ contentType: "application/json", accept: "application/json" },
+			{ contentType: "application/json", accept: "application/json" },
+		]);
+
+		const mcpRequests = requests.filter((item) => item.url.startsWith("/mcp"));
+		expect(mcpRequests).toEqual([
+			{
+				method: "POST",
+				url: "/mcp?session=sess-mcp",
+				body: { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+			},
+			{
+				method: "POST",
+				url: "/mcp?session=sess-mcp",
+				body: { jsonrpc: "2.0", method: "notifications/initialized" },
+			},
+			{
+				method: "POST",
+				url: "/mcp?session=sess-mcp",
+				body: { jsonrpc: "2.0", id: 2, method: "tools/list" },
+			},
+		]);
+
+		expect(out).toHaveLength(2);
+		for (const line of out) {
+			expect(line).not.toContain("\n");
+		}
+		expect(JSON.parse(out[0] ?? "")).toEqual({
+			jsonrpc: "2.0",
+			id: 1,
+			result: {
+				protocolVersion: "2025-03-26",
+				serverInfo: { name: "rex-graph", version: "0.1.0" },
+			},
+		});
+		expect(JSON.parse(out[1] ?? "")).toEqual({
+			jsonrpc: "2.0",
+			id: 2,
+			result: { tools: [{ name: "get_graph" }] },
+		});
+	});
+
+	it("mcp falls back to session=default when REX_SESSION is unset and rex is unavailable", async () => {
+		const binDir = createTempDir();
+		const fakeRexPath = path.join(binDir, "rex");
+		writeFileSync(fakeRexPath, `#!${process.execPath}\nprocess.exit(1);\n`, "utf8");
+		chmodSync(fakeRexPath, 0o755);
+
+		const { baseUrl, requests } = await startTestServer((req, res) => {
+			if (req.method === "POST" && req.url === "/mcp?session=default") {
+				sendJson(res, 200, {
+					jsonrpc: "2.0",
+					id: "ping-1",
+					result: {},
+				});
+				return;
+			}
+			sendJson(res, 404, { error: `Unhandled ${req.method} ${req.url}` });
+		});
+
+		const stdin = new PassThrough();
+		stdin.end(`${JSON.stringify({ jsonrpc: "2.0", id: "ping-1", method: "ping" })}\n`);
+
+		const out: string[] = [];
+		const err: string[] = [];
+		const code = await runCli(["mcp"], {
+			env: {
+				REX_GRAPH_URL: baseUrl,
+				PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+			},
+			stdin,
+			stdout: (line) => out.push(line),
+			stderr: (line) => err.push(line),
+		});
+
+		expect(err).toEqual([]);
+		expect(code).toBe(0);
+		expect(out).toEqual([JSON.stringify({ jsonrpc: "2.0", id: "ping-1", result: {} })]);
+		expect(requests.filter((item) => item.url.startsWith("/mcp"))).toEqual([
+			{
+				method: "POST",
+				url: "/mcp?session=default",
+				body: { jsonrpc: "2.0", id: "ping-1", method: "ping" },
+			},
+		]);
+	});
+
+	it("mcp emits JSON-RPC -32603 on network failure for requests with an id and rejects extra positionals", async () => {
+		const closedServer = createServer();
+		await new Promise<void>((resolve, reject) => {
+			closedServer.once("error", reject);
+			closedServer.listen(0, "127.0.0.1", () => resolve());
+		});
+		const address = closedServer.address();
+		if (!address || typeof address === "string") {
+			throw new Error("Expected TCP server address");
+		}
+		const deadBaseUrl = `http://127.0.0.1:${address.port}`;
+		await new Promise<void>((resolve) => {
+			closedServer.close(() => resolve());
+		});
+
+		const stdin = new PassThrough();
+		stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+		stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "tools/list" })}\n`);
+		stdin.end();
+
+		const out: string[] = [];
+		const err: string[] = [];
+		const code = await runCli(["mcp", "--session", "sess-dead"], {
+			env: { REX_GRAPH_URL: deadBaseUrl },
+			ensureServer: async () => {},
+			stdin,
+			stdout: (line) => out.push(line),
+			stderr: (line) => err.push(line),
+		});
+
+		expect(err).toEqual([]);
+		expect(code).toBe(0);
+		expect(out).toHaveLength(1);
+		expect(JSON.parse(out[0] ?? "")).toMatchObject({
+			jsonrpc: "2.0",
+			id: 0,
+			error: {
+				code: -32603,
+			},
+		});
+
+		const usageErr: string[] = [];
+		const usageCode = await runCli(["mcp", "unexpected"], {
+			env: { REX_GRAPH_URL: deadBaseUrl },
+			stdout: () => {},
+			stderr: (line) => usageErr.push(line),
+		});
+		expect(usageCode).toBe(1);
+		expect(usageErr).toEqual(["Usage: rex-graph mcp [--session <id>]"]);
 	});
 });
