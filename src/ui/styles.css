@@ -1071,8 +1071,8 @@ textarea {
 .dev-chat-card {
 	width: 370px;
 	max-width: calc(100vw - 32px);
-	max-height: 520px;
-	height: min(520px, calc(100vh - 80px));
+	max-height: min(520px, calc(100vh - 64px));
+	height: min(520px, calc(100vh - 64px));
 	display: flex;
 	flex-direction: column;
 	background: #14141a;
@@ -1083,6 +1083,7 @@ textarea {
 }
 
 .dev-chat-header {
+	flex: 0 0 auto;
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
@@ -1166,6 +1167,7 @@ textarea {
 }
 
 .dev-chat-context {
+	flex: 0 0 auto;
 	padding: 6px 12px;
 	background: #0e0e13;
 	border-bottom: 1px solid #22222b;
@@ -1389,6 +1391,7 @@ textarea {
 }
 
 .dev-chat-composer {
+	flex: 0 0 auto;
 	display: flex;
 	align-items: flex-end;
 	gap: 8px;
