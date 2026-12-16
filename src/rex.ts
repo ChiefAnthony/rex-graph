@@ -29,12 +29,14 @@ export interface DockBlockBesideGraphOptions {
 	readonly graphBlockId: string;
 	readonly targetBlockId: string;
 	readonly focus: boolean;
+	readonly managedBlockIds?: ReadonlySet<string>;
 }
 
 export interface UndockGraphWindowOptions {
 	readonly sessionId: string;
 	readonly windowId: string | null;
 	readonly graphBlockId: string;
+	readonly managedBlockIds?: ReadonlySet<string>;
 }
 
 export type RexSessionEvent =
@@ -328,7 +330,9 @@ export function createLiveRexAdapter(options?: LiveRexAdapterOptions): RexAdapte
 				findGraphWindowPlacedBlocks(view, opts.windowId, opts.graphBlockId) ?? new Set<string>();
 
 			for (const placedId of placedIds) {
-				if (placedId !== opts.graphBlockId && placedId !== opts.targetBlockId) {
+				const isManaged =
+					opts.managedBlockIds === undefined || opts.managedBlockIds.has(placedId);
+				if (placedId !== opts.graphBlockId && placedId !== opts.targetBlockId && isManaged) {
 					await callRexApi(rexBin, opts.sessionId, "session.detach_block", {
 						block_id: placedId,
 					});
@@ -359,7 +363,9 @@ export function createLiveRexAdapter(options?: LiveRexAdapterOptions): RexAdapte
 				return;
 			}
 			for (const placedId of placedIds) {
-				if (placedId !== opts.graphBlockId) {
+				const isManaged =
+					opts.managedBlockIds === undefined || opts.managedBlockIds.has(placedId);
+				if (placedId !== opts.graphBlockId && isManaged) {
 					await callRexApi(rexBin, opts.sessionId, "session.detach_block", {
 						block_id: placedId,
 					});

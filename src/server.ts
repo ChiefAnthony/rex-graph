@@ -1072,11 +1072,19 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 						return;
 					}
 
+					const managedBlockIds = new Set<string>();
+					for (const node of session.graph.nodes) {
+						if (node.blockId !== null) {
+							managedBlockIds.add(node.blockId);
+						}
+					}
+
 					if (parsed.value.nodeId === null) {
 						await rex.undockGraphWindow({
 							sessionId,
 							windowId: nextWindowId,
 							graphBlockId: nextGraphBlockId,
+							managedBlockIds,
 						});
 						session.graph = {
 							...session.graph,
@@ -1108,6 +1116,7 @@ export function createGraphServer(options?: GraphServerOptions): GraphServerHand
 						graphBlockId: nextGraphBlockId,
 						targetBlockId: target.blockId,
 						focus: parsed.value.focus ?? false,
+						managedBlockIds,
 					});
 
 					session.graph = {

@@ -68,13 +68,15 @@ export interface CliDeps {
 	readonly stderr?: (line: string) => void;
 	readonly ensureServer?: (baseUrl: string) => Promise<void>;
 	readonly openRexGraphTab?: (opts: OpenRexGraphTabOptions) => Promise<OpenRexGraphTabResult>;
+	readonly isTTY?: boolean;
+	readonly runInPlace?: (pageUrl: string) => Promise<number>;
 }
 
 const USAGE_TEXT = [
-	"Usage: rex-graph <command> [options]",
+	"Usage: rex-graph [command] [options]",
 	"",
 	"Commands:",
-	"  open [--session <id>] [--block <id>]",
+	"  open [--split | --tab] [--session <id>] [--block <id>]   (default when no command is given)",
 	"  ls [--session <id>] [--json]",
 	"  add <title> [--agent claude|codex|agy|pi|opencode] [--mode discuss|build] [--after id1,id2] [--prompt <text>] [--prompt-file <path>] [--cwd <dir>] [--worktree] [--draft] [--session <id>] [--json]",
 	"  done [<nodeId>] [--note <text>] [--session <id>]",
@@ -442,38 +444,72 @@ async function launchTerminalBrowserInBlock(
 	);
 }
 
+async function runTerminalBrowserInPlace(
+	pageUrl: string,
+	env: NodeJS.ProcessEnv,
+): Promise<number> {
+	const mergedEnv: NodeJS.ProcessEnv = {
+		...env,
+		PATH: env.PATH ? appendMissingExtraPath(env.PATH) : prependExtraPath(process.env.PATH),
+	};
+	return new Promise((resolve, reject) => {
+		const child = spawn("terminal-browser", ["open", pageUrl], {
+			stdio: "inherit",
+			env: mergedEnv,
+		});
+		child.on("error", reject);
+		child.on("close", (code) => {
+			resolve(code ?? 0);
+		});
+	});
+}
+
+async function resolveCurrentPane(
+	sessionId: string,
+	requestedBlockId: string | undefined,
+	env: NodeJS.ProcessEnv,
+): Promise<{ windowId: string; blockId: string } | null> {
+	let blockId = requestedBlockId?.trim() || env.REX_BLOCK?.trim() || "";
+	let windowId = "";
+	if (!blockId) {
+		try {
+			const whoami = await execRexJson(["whoami", "--json"], env);
+			if (isRecord(whoami)) {
+				if (typeof whoami.block_id === "string" && whoami.block_id.trim()) {
+					blockId = whoami.block_id.trim();
+				}
+				if (typeof whoami.window_id === "string" && whoami.window_id.trim()) {
+					windowId = whoami.window_id.trim();
+				}
+			}
+		} catch {}
+	}
+	if (!blockId) {
+		return null;
+	}
+	if (!windowId) {
+		try {
+			const viewPayload = await execRexJson(
+				["api", "call", "-s", sessionId, "session.view", "{}"],
+				env,
+			);
+			windowId = findWindowForBlock(viewPayload, blockId) ?? "";
+		} catch {}
+	}
+	return { windowId, blockId };
+}
+
 async function createDefaultOpenRexGraphTab(
 	opts: OpenRexGraphTabOptions,
 	env: NodeJS.ProcessEnv,
-	requestedBlockId?: string,
+	placement: "split" | "tab",
+	anchorBlockId?: string,
 ): Promise<OpenRexGraphTabResult> {
 	const { sessionId, baseUrl, currentGraph } = opts;
 	const viewPayload = await execRexJson(
 		["api", "call", "-s", sessionId, "session.view", "{}"],
 		env,
 	);
-
-	if (requestedBlockId) {
-		const existingWindowId = findWindowForBlock(viewPayload, requestedBlockId);
-		if (existingWindowId) {
-			await execRexJson(
-				[
-					"api",
-					"call",
-					"-s",
-					sessionId,
-					"session.focus_window",
-					JSON.stringify({ window_id: existingWindowId }),
-				],
-				env,
-			);
-			if (requestedBlockId !== currentGraph.view.graphBlockId) {
-				const pageUrl = buildGraphPageUrl(baseUrl, sessionId, existingWindowId, requestedBlockId);
-				await launchTerminalBrowserInBlock(sessionId, requestedBlockId, pageUrl, env);
-			}
-			return { windowId: existingWindowId, graphBlockId: requestedBlockId };
-		}
-	}
 
 	const existingGraphBlockId = currentGraph.view.graphBlockId;
 	if (existingGraphBlockId) {
@@ -485,13 +521,57 @@ async function createDefaultOpenRexGraphTab(
 					"call",
 					"-s",
 					sessionId,
-					"session.focus_window",
-					JSON.stringify({ window_id: foundWindowId }),
+					"session.focus_block",
+					JSON.stringify({ block_id: existingGraphBlockId }),
 				],
 				env,
 			);
 			return { windowId: foundWindowId, graphBlockId: existingGraphBlockId };
 		}
+	}
+
+	if (placement === "split") {
+		const resolvedAnchor = anchorBlockId?.trim() || env.REX_BLOCK?.trim() || undefined;
+		const anchorWindowId = resolvedAnchor
+			? findWindowForBlock(viewPayload, resolvedAnchor)
+			: null;
+		const splitSpec: Record<string, unknown> = {
+			direction: "horizontal",
+			side: "after",
+			ratio: 0.45,
+			focus: true,
+			layout: {
+				block: {
+					flavor: "com.superlogical.terminal.shell",
+					label: "graph",
+				},
+			},
+		};
+		if (resolvedAnchor && anchorWindowId) {
+			splitSpec.anchor_id = resolvedAnchor;
+		}
+		const created = await execRexJson(
+			["api", "call", "-s", sessionId, "session.new_split", JSON.stringify(splitSpec)],
+			env,
+		);
+		if (!isRecord(created) || !Array.isArray(created.block_ids)) {
+			throw new Error("Unexpected response from rex session.new_split.");
+		}
+		const graphBlockId = created.block_ids[0];
+		if (typeof graphBlockId !== "string" || graphBlockId.length === 0) {
+			throw new Error("rex session.new_split did not return a graph block ID.");
+		}
+		let windowId = anchorWindowId;
+		if (!windowId) {
+			const updatedView = await execRexJson(
+				["api", "call", "-s", sessionId, "session.view", "{}"],
+				env,
+			);
+			windowId = findWindowForBlock(updatedView, graphBlockId) ?? "";
+		}
+		const pageUrl = buildGraphPageUrl(baseUrl, sessionId, windowId, graphBlockId);
+		await launchTerminalBrowserInBlock(sessionId, graphBlockId, pageUrl, env);
+		return { windowId, graphBlockId };
 	}
 
 	const newWindowSpec = JSON.stringify({
@@ -607,6 +687,8 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 				help: { type: "boolean", short: "h" },
 				session: { type: "string" },
 				block: { type: "string" },
+				split: { type: "boolean" },
+				tab: { type: "boolean" },
 				json: { type: "boolean" },
 				agent: { type: "string" },
 				mode: { type: "string" },
@@ -623,9 +705,9 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 		});
 
 		const { values: flags, positionals } = parsed;
-		const command = positionals[0];
+		const command = positionals[0] ?? "open";
 
-		if (flags.help || !command || command === "help") {
+		if (flags.help || command === "help") {
 			stdout(USAGE_TEXT);
 			return 0;
 		}
@@ -633,7 +715,12 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 		switch (command) {
 			case "open": {
 				if (positionals.length > 1) {
-					throw new Error("Usage: rex-graph open [--session <id>] [--block <id>]");
+					throw new Error(
+						"Usage: rex-graph open [--split | --tab] [--session <id>] [--block <id>]",
+					);
+				}
+				if (flags.split && flags.tab) {
+					throw new Error("Cannot pass both --split and --tab.");
 				}
 				const sessionId = await resolveSessionId(flags.session, env);
 				await ensureServer(baseUrl);
@@ -642,6 +729,30 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 				);
 				const currentGraph = parseGraphResponse(graphPayload);
 				const requestedBlockId = flags.block?.trim() || undefined;
+				const interactive = deps?.isTTY ?? Boolean(process.stdout.isTTY);
+
+				if (interactive && !flags.split && !flags.tab && !deps?.openRexGraphTab) {
+					const pane = await resolveCurrentPane(sessionId, requestedBlockId, env);
+					if (pane) {
+						const registerInput: RegisterViewInput = {
+							windowId: pane.windowId,
+							graphBlockId: pane.blockId,
+						};
+						await requestJson(
+							`${baseUrl}/api/register-view?session=${encodeURIComponent(sessionId)}`,
+							{
+								method: "POST",
+								body: JSON.stringify(registerInput),
+							},
+						);
+						const pageUrl = buildGraphPageUrl(baseUrl, sessionId, pane.windowId, pane.blockId);
+						const runInPlace =
+							deps?.runInPlace ?? ((url: string) => runTerminalBrowserInPlace(url, env));
+						return await runInPlace(pageUrl);
+					}
+				}
+
+				const placement: "split" | "tab" = flags.tab ? "tab" : "split";
 				const tabResult = deps?.openRexGraphTab
 					? await deps.openRexGraphTab({
 							sessionId,
@@ -656,6 +767,7 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 					: await createDefaultOpenRexGraphTab(
 							{ sessionId, baseUrl, currentGraph },
 							env,
+							placement,
 							requestedBlockId,
 						);
 
@@ -670,7 +782,7 @@ export async function runCli(argv: string[], deps?: CliDeps): Promise<number> {
 						body: JSON.stringify(registerInput),
 					},
 				);
-				stdout(`Graph ready in window ${tabResult.windowId} (${baseUrl})`);
+				stdout(`Graph ready in pane ${tabResult.graphBlockId} (${baseUrl})`);
 				return 0;
 			}
 

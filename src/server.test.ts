@@ -404,12 +404,14 @@ describe("rex-graph HTTP/SSE server", () => {
 		const dockAPayload: GraphResponse = await dockARes.json();
 		expect(dockAPayload.graph.view.dockedNodeId).toBe(nodeA.id);
 		expect(fakeRex.docked).toHaveLength(1);
+		const expectedManaged = new Set([nodeA.blockId ?? "", nodeB.blockId ?? ""]);
 		expect(fakeRex.docked[0]).toEqual({
 			sessionId: "dock-sess",
 			windowId: "win-main",
 			graphBlockId: "blk-graph",
 			targetBlockId: nodeA.blockId,
 			focus: true,
+			managedBlockIds: expectedManaged,
 		});
 
 		const dockBRes = await fetch(`${baseUrl}/api/dock?session=dock-sess`, {
@@ -427,6 +429,7 @@ describe("rex-graph HTTP/SSE server", () => {
 			graphBlockId: "blk-graph",
 			targetBlockId: nodeB.blockId,
 			focus: false,
+			managedBlockIds: expectedManaged,
 		});
 
 		const undockRes = await fetch(`${baseUrl}/api/dock?session=dock-sess`, {
@@ -442,6 +445,7 @@ describe("rex-graph HTTP/SSE server", () => {
 				sessionId: "dock-sess",
 				windowId: "win-main",
 				graphBlockId: "blk-graph",
+				managedBlockIds: expectedManaged,
 			},
 		]);
 
@@ -589,8 +593,13 @@ describe("rex-graph HTTP/SSE server", () => {
 			"        layers: [{",
 			"          layout: {",
 			"            split: {",
-			'              before: { block_id: "blk-graph" },',
-			'              after: { block_id: "blk-old" }',
+			'              before: { block_id: "blk-user-chat" },',
+			"              after: {",
+			"                split: {",
+			'                  before: { block_id: "blk-graph" },',
+			'                  after: { block_id: "blk-old" }',
+			"                }",
+			"              }",
 			"            }",
 			"          }",
 			"        }]",
@@ -647,12 +656,14 @@ describe("rex-graph HTTP/SSE server", () => {
 			graphBlockId: "blk-graph",
 			targetBlockId: "blk-target",
 			focus: true,
+			managedBlockIds: new Set(["blk-old", "blk-target"]),
 		});
 
 		await live.undockGraphWindow({
 			sessionId: "s-live",
 			windowId: "w-1",
 			graphBlockId: "blk-graph",
+			managedBlockIds: new Set(["blk-old", "blk-target"]),
 		});
 
 		await live.closeBlock("s-live", "blk-missing");
@@ -692,6 +703,13 @@ describe("rex-graph HTTP/SSE server", () => {
 					args[4] === "session.detach_block" && args[5] === JSON.stringify({ block_id: "blk-old" }),
 			),
 		).toBe(true);
+		expect(
+			calls.some(
+				(args) =>
+					args[4] === "session.detach_block" &&
+					args[5] === JSON.stringify({ block_id: "blk-user-chat" }),
+			),
+		).toBe(false);
 		expect(
 			calls.some((args) => args[4] === "session.move_block" && args[5]?.includes('"ratio":0.56')),
 		).toBe(true);

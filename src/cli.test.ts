@@ -386,7 +386,7 @@ describe("rex-graph CLI", () => {
 			baseUrl,
 			currentGraph: initialGraph,
 		});
-		expect(openOut).toEqual([`Graph ready in window win-7 (${baseUrl})`]);
+		expect(openOut).toEqual([`Graph ready in pane blk-graph (${baseUrl})`]);
 
 		const dockCode = await runCli(["dock", "n-1", "--focus"], {
 			env,
@@ -466,7 +466,7 @@ describe("rex-graph CLI", () => {
 		expect(badAgentErr.join("\n")).toContain("unknown-bot");
 	});
 
-	it("resolves session via rex ls fallback and launches terminal-browser via default openRexGraphTab", async () => {
+	it("splits inside the current tab by default and supports --tab for a new window", async () => {
 		const binDir = createTempDir();
 		const logFile = path.join(binDir, "rex-calls.jsonl");
 		const fakeRexPath = path.join(binDir, "rex");
@@ -478,11 +478,15 @@ describe("rex-graph CLI", () => {
 			`if (args[0] === "whoami") { process.exit(1); }`,
 			`if (args[0] === "ls") { process.stdout.write(JSON.stringify({ sessions: [{ session_id: "sess-from-ls" }] })); process.exit(0); }`,
 			`if (args[0] === "api" && args[4] === "session.view") {`,
-			`  process.stdout.write(JSON.stringify({ windows: [{ window_id: "w-other", layers: [{ kind: "tiled", layout: { block_id: "b-other" } }] }] }));`,
+			`  process.stdout.write(JSON.stringify({ windows: [{ window_id: "w-cur", layers: [{ kind: "tiled", layout: { block_id: "b-anchor" } }] }] }));`,
+			`  process.exit(0);`,
+			`}`,
+			`if (args[0] === "api" && args[4] === "session.new_split") {`,
+			`  process.stdout.write(JSON.stringify({ anchor_id: "b-anchor", block_ids: ["b-split-graph"], split_ids: ["sp-1"], revision: 2 }));`,
 			`  process.exit(0);`,
 			`}`,
 			`if (args[0] === "api" && args[4] === "session.new_window") {`,
-			`  process.stdout.write(JSON.stringify({ window_id: "w-new", block_ids: ["b-graph"] }));`,
+			`  process.stdout.write(JSON.stringify({ window_id: "w-new", block_ids: ["b-tab-graph"] }));`,
 			`  process.exit(0);`,
 			`}`,
 			`if (args[0] === "block" && args[1] === "call") {`,
@@ -513,18 +517,19 @@ describe("rex-graph CLI", () => {
 
 		const out: string[] = [];
 		const err: string[] = [];
-		const code = await runCli(["open"], {
+		const code = await runCli(["open", "--block", "b-anchor"], {
 			env: {
 				REX_GRAPH_URL: baseUrl,
 				PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
 			},
+			isTTY: false,
 			stdout: (line) => out.push(line),
 			stderr: (line) => err.push(line),
 		});
 
 		expect(err).toEqual([]);
 		expect(code).toBe(0);
-		expect(out).toEqual([`Graph ready in window w-new (${baseUrl})`]);
+		expect(out).toEqual([`Graph ready in pane b-split-graph (${baseUrl})`]);
 
 		const calls = readFileSync(logFile, "utf8")
 			.trim()
@@ -538,26 +543,85 @@ describe("rex-graph CLI", () => {
 			"call",
 			"-s",
 			"sess-from-ls",
-			"session.new_window",
+			"session.new_split",
 		]);
-		expect(calls[4]?.slice(0, 6)).toEqual([
-			"block",
-			"call",
-			"-s",
-			"sess-from-ls",
-			"-b",
-			"b-graph",
-		]);
-		const expectedUrl = `${baseUrl}/?session=sess-from-ls&window=w-new&block=b-graph`;
+		expect(JSON.parse(calls[3]?.[5] ?? "{}")).toMatchObject({
+			anchor_id: "b-anchor",
+			direction: "horizontal",
+			side: "after",
+			focus: true,
+		});
+		const expectedUrl = `${baseUrl}/?session=sess-from-ls&window=w-cur&block=b-split-graph`;
 		expect(calls[4]?.[7]).toBe(
 			JSON.stringify({ data: `exec terminal-browser open ${JSON.stringify(expectedUrl)}\r` }),
 		);
 
 		const registerReq = requests.find((item) => item.url.startsWith("/api/register-view"));
-		expect(registerReq?.body).toEqual({ windowId: "w-new", graphBlockId: "b-graph" });
+		expect(registerReq?.body).toEqual({ windowId: "w-cur", graphBlockId: "b-split-graph" });
+
+		const tabCode = await runCli(["open", "--tab"], {
+			env: {
+				REX_GRAPH_URL: baseUrl,
+				PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+			},
+			isTTY: false,
+			stdout: () => {},
+			stderr: () => {},
+		});
+		expect(tabCode).toBe(0);
 	});
 
-	it("focuses existing window when currentGraph.view.graphBlockId is still in a split tiled layout", async () => {
+	it("opens in-place inside the current pane when run interactively on a TTY with bare rex-graph", async () => {
+		const binDir = createTempDir();
+		const fakeRexPath = path.join(binDir, "rex");
+		const script = [
+			`#!${process.execPath}`,
+			`const args = process.argv.slice(2);`,
+			`if (args[0] === "api" && args[4] === "session.view") {`,
+			`  process.stdout.write(JSON.stringify({ windows: [{ window_id: "w-here", layers: [{ kind: "tiled", layout: { block_id: "b-here" } }] }] }));`,
+			`  process.exit(0);`,
+			`}`,
+			`process.exit(1);`,
+		].join("\n");
+		writeFileSync(fakeRexPath, script, "utf8");
+		chmodSync(fakeRexPath, 0o755);
+
+		const { baseUrl, requests } = await startTestServer((req, res) => {
+			if (req.method === "GET" && req.url === "/api/graph?session=s-tty") {
+				sendJson(res, 200, { graph: makeGraph({ sessionId: "s-tty" }) });
+				return;
+			}
+			if (req.method === "POST" && req.url === "/api/register-view?session=s-tty") {
+				sendJson(res, 200, { ok: true });
+				return;
+			}
+			sendJson(res, 404, { error: "Not found" });
+		});
+
+		let launchedUrl = "";
+		const code = await runCli([], {
+			env: {
+				REX_GRAPH_URL: baseUrl,
+				REX_SESSION: "s-tty",
+				REX_BLOCK: "b-here",
+				PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+			},
+			isTTY: true,
+			runInPlace: async (url) => {
+				launchedUrl = url;
+				return 0;
+			},
+			stdout: () => {},
+			stderr: () => {},
+		});
+
+		expect(code).toBe(0);
+		expect(launchedUrl).toBe(`${baseUrl}/?session=s-tty&window=w-here&block=b-here`);
+		const registerReq = requests.find((item) => item.url.startsWith("/api/register-view"));
+		expect(registerReq?.body).toEqual({ windowId: "w-here", graphBlockId: "b-here" });
+	});
+
+	it("focuses existing graph block when currentGraph.view.graphBlockId is still in a split tiled layout", async () => {
 		const binDir = createTempDir();
 		const logFile = path.join(binDir, "rex-focus-calls.jsonl");
 		const fakeRexPath = path.join(binDir, "rex");
@@ -578,7 +642,7 @@ describe("rex-graph CLI", () => {
 			`  }));`,
 			`  process.exit(0);`,
 			`}`,
-			`if (args[0] === "api" && args[4] === "session.focus_window") {`,
+			`if (args[0] === "api" && args[4] === "session.focus_block") {`,
 			`  process.stdout.write("{}");`,
 			`  process.exit(0);`,
 			`}`,
@@ -610,12 +674,13 @@ describe("rex-graph CLI", () => {
 				REX_GRAPH_URL: baseUrl,
 				PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
 			},
+			isTTY: false,
 			stdout: (line) => out.push(line),
 			stderr: () => {},
 		});
 
 		expect(code).toBe(0);
-		expect(out).toEqual([`Graph ready in window w-existing (${baseUrl})`]);
+		expect(out).toEqual([`Graph ready in pane b-existing (${baseUrl})`]);
 
 		const calls = readFileSync(logFile, "utf8")
 			.trim()
@@ -628,8 +693,8 @@ describe("rex-graph CLI", () => {
 				"call",
 				"-s",
 				"s-focus",
-				"session.focus_window",
-				JSON.stringify({ window_id: "w-existing" }),
+				"session.focus_block",
+				JSON.stringify({ block_id: "b-existing" }),
 			],
 		]);
 		const registerReq = requests.find((item) => item.url.startsWith("/api/register-view"));
